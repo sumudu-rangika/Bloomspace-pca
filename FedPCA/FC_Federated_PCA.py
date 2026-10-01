@@ -441,7 +441,7 @@ class FCFederatedPCA:
         self.out = {"H_LOCAL": self.pca.H}
         return self.out
 
-    def copy_input_to_output(self):
-        print('MOVE INPUT TO OUTPUT')
-        #shutil.copytree(INPUT_DIR, OUTPUT_DIR, dirs_exist_ok=True)
-        shutil.copytree(self.input_dir, self.output_dir, dirs_exist_ok=True)
+    #def copy_input_to_output(self):
+    #    print('MOVE INPUT TO OUTPUT')
+    #    #shutil.copytree(INPUT_DIR, OUTPUT_DIR, dirs_exist_ok=True)
+    #    shutil.copytree(self.input_dir, self.output_dir, dirs_exist_ok=True)
