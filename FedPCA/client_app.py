@@ -28,8 +28,18 @@ def query(msg: Message, context: Context):
         f"PID={os.getpid()}, "
         f"partition={context.node_config['partition-id']}, "
         f"pca_id={id(pca)}"
+		f"output_dir={pca.output_dir}"
     )
-    
+
+	# Configure client-specific output directory once
+    if pca.client_id is None:
+        pca.setup_client_output(partition_id)
+
+        print(
+            f"Client {partition_id} output directory: "
+            f"{pca.output_dir}"
+        )
+		
     if pca.tabdata is None:
         # Flower's partition ID identifies the simulated node
         partition_id = int(context.node_config["partition-id"])
