@@ -67,7 +67,7 @@ class FCFederatedPCA:
 
         self.output_delimiter = "\t"
 
-     def setup_client_output(self, client_id):
+    def setup_client_output(self, client_id):
          self.client_id = str(client_id)
 
          base_output_dir = ("/Users/sumudusamarasinghe/Documents/Flwr_FedPCA/FedPCA4/FedPCA/output_dir")
