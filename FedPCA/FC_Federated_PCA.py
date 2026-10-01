@@ -45,26 +45,47 @@ class FCFederatedPCA:
         self.center = True
         self.unit_variance = True
 
+        self.client_id = None
+        self.output_dir = None
+        
         self.all_global_eigenvector_norms = []
 
-        self.input_dir = "input_dir"
-        os.makedirs(self.input_dir, exist_ok=True)
+        #self.input_dir = "input_dir"
+        #os.makedirs(self.input_dir, exist_ok=True)
+        #self.output_dir = "/Users/sumudusamarasinghe/Documents/Flwr_FedPCA/FedPCA4/FedPCA/output_dir"
+        #os.makedirs(self.output_dir, exist_ok=True)
 
-        self.output_dir = "/Users/sumudusamarasinghe/Documents/Flwr_FedPCA/FedPCA4/FedPCA/output_dir"
-        os.makedirs(self.output_dir, exist_ok=True)
-
-        self.projection_file = os.path.join(self.output_dir, "projections.csv")
-        self.left_eigenvector_file = os.path.join(self.output_dir, "left_eigenvector.csv")
-        self.right_eigenvector_file = os.path.join(self.output_dir, "right_eigenvector.csv")
-        self.eigenvalue_file = os.path.join(self.output_dir, "eigenvalue.csv")
-        self.scaled_data_file = os.path.join(self.output_dir, "scaled_data.csv")
-        self.log_file = os.path.join(self.output_dir, "run.log")
-        self.explained_variance_file = os.path.join(self.output_dir, "explained_variance_file.csv")
-        self.means_file = os.path.join(self.output_dir, "means_file.csv")
-        self.stds_file = os.path.join(self.output_dir, "stds_file.csv")
+        #self.projection_file = os.path.join(self.output_dir, "projections.csv")
+        #self.left_eigenvector_file = os.path.join(self.output_dir, "left_eigenvector.csv")
+        #self.right_eigenvector_file = os.path.join(self.output_dir, "right_eigenvector.csv")
+        #self.eigenvalue_file = os.path.join(self.output_dir, "eigenvalue.csv")
+        #self.scaled_data_file = os.path.join(self.output_dir, "scaled_data.csv")
+        #self.log_file = os.path.join(self.output_dir, "run.log")
+        #self.explained_variance_file = os.path.join(self.output_dir, "explained_variance_file.csv")
+        #self.means_file = os.path.join(self.output_dir, "means_file.csv")
+        #self.stds_file = os.path.join(self.output_dir, "stds_file.csv")
 
         self.output_delimiter = "\t"
-    
+
+     def setup_client_output(self, client_id):
+         self.client_id = str(client_id)
+
+         base_output_dir = ("/Users/sumudusamarasinghe/Documents/Flwr_FedPCA/FedPCA4/FedPCA/output_dir")
+
+         self.output_dir = os.path.join(base_output_dir, f"client_{self.client_id}")
+
+         os.makedirs(self.output_dir, exist_ok=True)
+
+         self.projection_file = os.path.join(self.output_dir, "projections.csv")
+         self.left_eigenvector_file = os.path.join(self.output_dir, "left_eigenvector.csv")
+         self.right_eigenvector_file = os.path.join(self.output_dir, "right_eigenvector.csv")
+         self.eigenvalue_file = os.path.join(self.output_dir, "eigenvalue.csv")
+         self.scaled_data_file = os.path.join(self.output_dir, "scaled_data.csv")
+         self.log_file = os.path.join(self.output_dir, "run.log")
+         self.explained_variance_file = os.path.join(self.output_dir, "explained_variance_file.csv")
+         self.means_file = os.path.join(self.output_dir, "means_file.csv")
+         self.stds_file = os.path.join(self.output_dir, "stds_file.csv") 
+
 #    def copy_configuration(self, config):
 #        print('[STARTUP] Copy configuration and create dir')
 #        self.config_available = config.config_available
