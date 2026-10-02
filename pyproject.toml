@@ -9,6 +9,7 @@ dependencies = [
     "flwr[simulation]>=1.29",
     "numpy",
     "pandas",
+    "scipy>=1.18.1",
 ]
 
 [tool.hatch.build.targets.wheel]

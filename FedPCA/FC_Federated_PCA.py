@@ -70,7 +70,7 @@ class FCFederatedPCA:
     def setup_client_output(self, client_id):
          self.client_id = str(client_id)
 
-         base_output_dir = ("/Users/sumudusamarasinghe/Documents/Flwr_FedPCA/FedPCA4/FedPCA/output_dir")
+         base_output_dir = ("./FedPCA/output_dir")
 
          self.output_dir = os.path.join(base_output_dir, f"client_{self.client_id}")
 

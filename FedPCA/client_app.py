@@ -22,16 +22,18 @@ def query(msg: Message, context: Context):
     """ Client receives the initial message from the Server App; Starting the Client App """
 
     stage = msg.content["config"]["stage"]
-    
+    # Flower's partition ID identifies the simulated node
+    partition_id = int(context.node_config["partition-id"])
+
     # // Each client load dataset only once
     print(
         f"PID={os.getpid()}, "
-        f"partition={context.node_config['partition-id']}, "
-        f"pca_id={id(pca)}"
-		f"output_dir={pca.output_dir}"
+        f"partition={partition_id}, "
+        f"pca_id={id(pca)} "
+        f"output_dir={pca.output_dir}"
     )
 
-	# Configure client-specific output directory once
+    # Configure client-specific output directory once
     if pca.client_id is None:
         pca.setup_client_output(partition_id)
 
@@ -41,8 +43,6 @@ def query(msg: Message, context: Context):
         )
 		
     if pca.tabdata is None:
-        # Flower's partition ID identifies the simulated node
-        partition_id = int(context.node_config["partition-id"])
 
         print(f"Loading dataset for client {partition_id}")
        
@@ -387,7 +387,7 @@ def query(msg: Message, context: Context):
         pca.save_pca()
         pca.save_scaled_data()
         pca.save_logs()
-        pca.copy_input_to_output()
+        # pca.copy_input_to_output()
 
         #tell server that this client finished
         return Message(

@@ -17,10 +17,20 @@ app = ServerApp()
 
 @app.main()
 def main(grid: Grid, context: Context) -> None:
-    """ This `ServerApp initializes preprocessing, a randon H marix (n_featurs x k), broadcast it to all clients, iteratively aggregates updated client H matrices and sends the aggregated H to all clients, generates reduced covariance matrices, performs Federated Gram-Schmidt alogirithm, finalise and save PCA results """
-    
+    """
+    This ServerApp
+     - initializes preprocessing, a randon H marix (n_featurs x k), broadcast it to all clients,
+     - iteratively aggregates updated client H matrices and sends the aggregated H to all clients,
+     - generates reduced covariance matrices,
+     - performs Federated Gram-Schmidt algorithm,
+     - finalize and save PCA results
+    """
+
+    # from .debug_utils import server_settrace
+    # server_settrace()
+
     print("👋 Hello from the ServerApp! Server Started..........")
-  
+
     expected_clients = int(context.run_config["expected-clients"])
     #centering_tolerance = float(context.run_config["centering-tolerance"])
     k = int(context.run_config["num_components"])
@@ -34,10 +44,10 @@ def main(grid: Grid, context: Context) -> None:
         raise ValueError("num-pre-iterations must be > 0")
 
     all_node_ids = wait_for_exactly_n_clients(grid, expected_clients)
-       
+
     aggregator = AggregatorFCFederatedPCA(k=k, n_iter=n_iter)
     np.random.seed(42)
-    
+
     #------------------------------------------------------------------------
     # // STEP 1: Feature validation (every site must share the same features)
     #------------------------------------------------------------------------
@@ -55,7 +65,7 @@ def main(grid: Grid, context: Context) -> None:
                     message_type=MessageType.QUERY,
                     dst_node_id=node_id,
             )
-            messages.append(msg)       
+            messages.append(msg)
 
     replies = grid.send_and_receive(messages)
     require_successful_replies(
@@ -64,7 +74,7 @@ def main(grid: Grid, context: Context) -> None:
         stage="check_row_names",
     )
 
-    n_features = validate_feature_alignment(replies, expected_clients)    
+    n_features = validate_feature_alignment(replies, expected_clients)
     total_samples = 0
     #nans = []
     for reply in replies:
@@ -72,16 +82,16 @@ def main(grid: Grid, context: Context) -> None:
                 raise RuntimeError("Client returned no content.")
             sample_count = reply.content["arrays"]["SAMPLE_COUNT"].numpy()
             #nan = reply.content["arrays"]["NAN"].numpy()
-            
+
             total_samples += np.sum(sample_count)
             #nans.append(nan)
-    
+
     #assign total_samples parameter to aggregator
-    aggregator.total_samples = total_samples     
-   
+    aggregator.total_samples = total_samples
+
     print("Received results from clients:", len(replies))
     #print(nans)
-    print(total_samples)    
+    print(total_samples)
 
     #---------------------------------------------
     # // STEP 2: Federated global mean calculation
@@ -115,7 +125,7 @@ def main(grid: Grid, context: Context) -> None:
             local_sum = reply.content["arrays"]["local_sums"].numpy()
             local_sums.append(local_sum)
     #print("local_sums:", local_sums)
-    
+
     aggregate_result = aggregator.compute_means(local_sums)
     print("aggregate MEANS shape:", aggregate_result["MEANS"].shape)
     print("aggregate MEANS size:", aggregate_result["MEANS"].size)
