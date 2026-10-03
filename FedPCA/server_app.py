@@ -1,19 +1,82 @@
 # server_app.py
 
-import random
 import time
 from collections.abc import Iterable
 from logging import INFO
+from typing import Optional
+
+import flwr
 import numpy as np
-from flwr.app import Context, Message, MessageType, RecordDict, ConfigRecord, ArrayRecord
+from flwr.app import Context, Message, MessageType, RecordDict, ConfigRecord, ArrayRecord, message_type
 from flwr.common.logger import log
 from flwr.common import Array
 from flwr.serverapp import Grid, ServerApp
+import pydantic
+
 from .grid_utils import broadcast_all
 from .FC_Federated_PCA import FCFederatedPCA
 from .Aggregator_FC_Federated_PCA import AggregatorFCFederatedPCA
 
 app = ServerApp()
+
+class RunConfig(pydantic.BaseModel):
+    expected_clients: int = pydantic.Field(ge=2)
+    num_components: int
+    n_iter: int = pydantic.Field(gt=0)
+    random_seed: int
+    # centering_tolerance: float
+    # h_orthonormality_tolerance: float
+
+    @property
+    def k(self):
+        return self.num_components
+
+
+class Query:
+
+    def __init__(self, grid: Grid,  rc: RunConfig, all_node_ids: list[int]):
+        self.grid = grid
+        self.rc = rc
+        self.all_node_ids = all_node_ids
+
+    def send(self, config: Optional[dict] = None, arrays: Optional[dict] = None) -> list[Message]:
+        assert config or arrays, "Either config or arrays is required."
+
+        content = {}
+        if config:
+            content["config"] = ConfigRecord(config)
+        if arrays:
+            content["arrays"] = ArrayRecord({
+                k: v if isinstance(v, Array) else Array(np.asarray(v))
+                for k, v in arrays.items()
+            })
+
+        messages = [
+            Message(content=RecordDict(content), message_type=MessageType.QUERY, dst_node_id=i)
+            for i in self.all_node_ids
+        ]
+
+        replies = self.grid.send_and_receive(messages)
+        # TODO: require_successful_replies needs a list which is problematic.
+        #       A large request might not  be sufficent
+        replies = list(replies)
+        self._require_successful_replies(replies, config)
+
+        return replies
+
+    def _require_successful_replies(self, replies: list[Message], config: Optional[dict] = None) -> None:
+        """Fail immediately if any required client reply is absent or erroneous."""
+        stage = config["stage"]
+        expected_clients = self.rc.expected_clients
+        errors = sum(reply.has_error() for reply in replies)
+        successes = len(replies) - errors
+        if successes != expected_clients:
+            err_msg = f"'{stage=}' received {successes}/{expected_clients} successful replies ({errors} errors)"
+            raise RuntimeError(err_msg)
+
+        for reply in replies:
+            if not reply.has_content():
+                raise RuntimeError("Client returned no content.")
 
 @app.main()
 def main(grid: Grid, context: Context) -> None:
@@ -26,60 +89,31 @@ def main(grid: Grid, context: Context) -> None:
      - finalize and save PCA results
     """
 
-    # from .debug_utils import server_settrace
-    # server_settrace()
-
     print("👋 Hello from the ServerApp! Server Started..........")
 
-    expected_clients = int(context.run_config["expected-clients"])
-    #centering_tolerance = float(context.run_config["centering-tolerance"])
-    k = int(context.run_config["num_components"])
-    n_iter = int(context.run_config["n_iter"])
-    random_seed = int(context.run_config["random-seed"])
-    #h_tolerance = float(context.run_config["h-orthonormality-tolerance"])
+    rc = RunConfig(**context.run_config)
 
-    if expected_clients < 2 :
-        raise ValueError("expected-clients must be >= 2 ")
-    if n_iter <= 0:
-        raise ValueError("num-pre-iterations must be > 0")
+    expected_clients = rc.expected_clients
+    k = rc.num_components
+    n_iter = rc.n_iter
 
+    # TODO: this all_node_ids looks problematic (not anyone can be part of federation rounds)
     all_node_ids = wait_for_exactly_n_clients(grid, expected_clients)
+    query = Query(grid, rc, all_node_ids)
 
     aggregator = AggregatorFCFederatedPCA(k=k, n_iter=n_iter)
-    np.random.seed(42)
 
     #------------------------------------------------------------------------
     # // STEP 1: Feature validation (every site must share the same features)
     #------------------------------------------------------------------------
     # Send an initialisation message to every client requesting information about the features for validation across all clients
-    messages = []
-    for node_id in all_node_ids:
-            msg = Message(
-                    content = RecordDict({
-                        "config": ConfigRecord({
-                            "stage": "check_row_names",
-                            "k": k,
-                            "n_iter": n_iter,
-                        }),
-                    }),
-                    message_type=MessageType.QUERY,
-                    dst_node_id=node_id,
-            )
-            messages.append(msg)
 
-    replies = grid.send_and_receive(messages)
-    require_successful_replies(
-        replies,
-        expected_clients,
-        stage="check_row_names",
-    )
+    replies = query.send(config={"stage": "check_row_names", "k": k, "n_iter": n_iter})
 
     n_features = validate_feature_alignment(replies, expected_clients)
     total_samples = 0
     #nans = []
     for reply in replies:
-            if not reply.has_content():
-                raise RuntimeError("Client returned no content.")
             sample_count = reply.content["arrays"]["SAMPLE_COUNT"].numpy()
             #nan = reply.content["arrays"]["NAN"].numpy()
 
@@ -97,31 +131,10 @@ def main(grid: Grid, context: Context) -> None:
     # // STEP 2: Federated global mean calculation
     #---------------------------------------------
     #Receive local feature sums from clients, aggregate and broadcast global feature means to all clients 
-    messages = []
-    for node_id in all_node_ids:
-            msg = Message(
-                    content = RecordDict({
-                        "config": ConfigRecord({
-                            "stage": "compute_means"
-                        }),
-                    }),
-                    message_type=MessageType.QUERY,
-                    dst_node_id=node_id,
-            )
-
-            messages.append(msg)
-
-    replies = grid.send_and_receive(messages)
-    require_successful_replies(
-        replies,
-        expected_clients,
-        stage="compute_means",
-    )
+    replies = query.send(config={"stage": "compute_means"})
 
     local_sums = []
     for reply in replies:
-            if not reply.has_content():
-                raise RuntimeError("Client returned no content.")
             local_sum = reply.content["arrays"]["local_sums"].numpy()
             local_sums.append(local_sum)
     #print("local_sums:", local_sums)
@@ -141,38 +154,14 @@ def main(grid: Grid, context: Context) -> None:
     #------------------------------------------------------------------------------
     # // STEP 3: Broadcast aggregate sums and Federated global variance calculation
     #------------------------------------------------------------------------------
-    messages = []
-    for node_id in all_node_ids:
-        messages.append(
-                    Message(
-                        content=RecordDict({
-                            "config": ConfigRecord({
-                            "stage": "compute_std"
-                        }),
 
-                        "arrays": ArrayRecord({
-                            "GLOBAL_MEAN": Array(
-                                aggregate_sum.astype(np.float64)
-                            )
-                        }),
-
-                    }),
-                    message_type=MessageType.QUERY,
-                    dst_node_id=node_id,
-                )
-            )
-
-    replies = grid.send_and_receive(messages)
-    require_successful_replies(
-        replies,
-        expected_clients,
-        stage="compute_std",
+    replies = query.send(
+        config={"stage": "compute_std"},
+        arrays={"GLOBAL_MEAN": aggregate_sum},
     )
 
     sum_of_sqrs = []
     for reply in replies:
-            if not reply.has_content():
-                raise RuntimeError("Client returned no content.")
             sum_of_sqr = reply.content["arrays"]["sum_of_sqrs"].numpy()  
             sum_of_sqrs.append(sum_of_sqr)
     print("sum of sqrs from clients:", sum_of_sqrs)
@@ -182,41 +171,20 @@ def main(grid: Grid, context: Context) -> None:
     #----------------------------------------------------------------------------
     # // STEP 4: Broadcast aggregate sum_of_sqrs to all clients for apply scaling
     #---------------------------------------------------------------------------- 
-    messages = []
-    for node_id in all_node_ids:
-        messages.append(
-                    Message(
-                        content=RecordDict({
-                            "config": ConfigRecord({
-                            "stage": "apply_scaling"
-                        }),
-
-                        "arrays": ArrayRecord({
-                            "STDS": Array(np.asarray(aggregate_results["STDS"], dtype=np.float64)),
-                            "SELECT": Array(np.asarray(aggregate_results["SELECT"], dtype=np.float64)),       
-                            "REMOVE": Array(np.asarray(aggregate_results["REMOVE"], dtype=np.float64)),
-                            "VARIANCES": Array(np.asarray(aggregate_results["VARIANCES"], dtype=np.float64)),
-                        }),
-
-                    }),
-                    message_type=MessageType.QUERY,
-                    dst_node_id=node_id,
-                )
-            )
-
-    replies = grid.send_and_receive(messages)
-    require_successful_replies(
-        replies,
-        expected_clients,
-        stage="broadcast_mean",
+    replies = query.send(
+        config={"stage": "apply_scaling"},
+        arrays={
+            "STDS": aggregate_results["STDS"],
+            "SELECT": aggregate_results["SELECT"],
+            "REMOVE": aggregate_results["REMOVE"],
+            "VARIANCES": aggregate_results["VARIANCES"],
+        },
     )
 
     tabdata_scaled_shapes = []
     for reply in replies:
-            if not reply.has_content():
-                raise RuntimeError("Client returned no content.")
-            tabdata_scaled_shape = reply.content["arrays"]["tabdata_scaled_shape"].numpy()
-            tabdata_scaled_shapes.append(tabdata_scaled_shape)
+        tabdata_scaled_shape = reply.content["arrays"]["tabdata_scaled_shape"].numpy()
+        tabdata_scaled_shapes.append(tabdata_scaled_shape)
     print("tabdata_scaled_shapes:", tabdata_scaled_shapes)
 
     #------------------------------------------------------------------------------
@@ -224,6 +192,7 @@ def main(grid: Grid, context: Context) -> None:
     #------------------------------------------------------------------------------
     print("Server initializes a random global H matrix .....")
 
+    np.random.seed(rc.random_seed)
     H_global = np.random.randn(
             n_features,
             k        
@@ -237,39 +206,14 @@ def main(grid: Grid, context: Context) -> None:
         print(f"\n========== Iteration {rnd+1} ==========")
         
         # Send current global H to every client
-        messages = []
-        for node_id in all_node_ids:
-            msg = Message(
-                    content = RecordDict({
-                        "config": ConfigRecord({
-                            "stage": "iter"
-                        }),
-                   
-                        "arrays": ArrayRecord({
-                            "H_GLOBAL": Array(
-                                H_global.astype(np.float64)
-                             )           
-                        }),
-                    }),
-                    message_type=MessageType.QUERY,
-                    dst_node_id=node_id,
-            )
-
-            messages.append(msg)
-    
-        # // Send messages (random H) and wait for all clients to send results (updated H)
-        replies = grid.send_and_receive(messages)
-        require_successful_replies(
-        replies,
-        expected_clients,
-        stage="check_row_names",
+        replies = query.send(
+            config={"stage": "iter"},
+            arrays={"H_GLOBAL": H_global},
         )
-        log(INFO, "Received %s/%s results: updated H matrices", len(replies), len(messages))
+        log(INFO, "Received %s results: updated H matrices", len(replies))
     
         H_list = []
         for reply in replies:
-            if not reply.has_content():
-                raise RuntimeError("Client returned no content.")
             H_local = reply.content["arrays"]["H_LOCAL"].numpy()
             print("Received H_LOCAL:", H_local.shape)
             H_list.append(H_local)
@@ -285,42 +229,14 @@ def main(grid: Grid, context: Context) -> None:
     #------------------------------ 
     print(f"\n========== Iteration {rnd+1} ==========")
 
-    messages = []
-
-    for node_id in all_node_ids:
-        messages.append(
-                Message(
-                    content=RecordDict({
-                        "config": ConfigRecord({
-                            "stage": "reduced"
-                        }),
-
-                        "arrays": ArrayRecord({
-                            "H_GLOBAL": Array(
-                                H_global.astype(np.float64)
-                            )
-                        }),
-
-                    }),
-                    message_type=MessageType.QUERY,
-                    dst_node_id=node_id,
-                )
-            )
-
-    replies = grid.send_and_receive(messages)
-    require_successful_replies(
-        replies,
-        expected_clients,
-        stage="check_row_names",
+    replies = query.send(
+        config={"stage": "reduced"},
+        arrays={"H_GLOBAL": H_global},
     )
     
     # // Receive reduce covariance matrices
     reduced_list = []
     for i, reply in enumerate(replies):
-        if not reply.has_content():
-            raise RuntimeError(
-                    f"Client {i} returned no content."
-            )
         reduced = reply.content["arrays"]["REDUCED_COV"].numpy()
 
         print(f"Client {i} reduced covariance:", reduced.shape)
@@ -339,43 +255,16 @@ def main(grid: Grid, context: Context) -> None:
     
     # // Send u_global result to all clients and wait for all client responses 
     current_vector = 0
-    messages = []
-
-    for node_id in all_node_ids:
-        messages.append(
-                Message(
-                    content=RecordDict({
-                        "config": ConfigRecord({
-                            "stage": "compute_final_h",
-                            "CURRENT_VECTOR": current_vector
-                        }),
-
-                        "arrays": ArrayRecord({
-                            "U_GLOBAL": Array(
-                                u_global.astype(np.float64)
-                            )
-                        }),
-
-                    }),
-                    message_type=MessageType.QUERY,
-                    dst_node_id=node_id,
-                )
-            )
-    
-    replies = grid.send_and_receive(messages)
-    require_successful_replies(
-        replies,
-        expected_clients,
-        stage="check_row_names",
+    replies = query.send(
+        config={"stage": "compute_final_h", "CURRENT_VECTOR": current_vector},
+        arrays={"U_GLOBAL": u_global},
     )
 
     local_eigenvector_norm_list = []
     for reply in replies:
-            if not reply.has_content():
-                raise RuntimeError("Client returned no content.")
-            local_eigenvector_norm = reply.content["arrays"]["LOCAL_EIGENVECTOR_NORM"].numpy()
-            print("Received LOCAL_EIGENVECTOR_NORM:", local_eigenvector_norm.shape)
-            local_eigenvector_norm_list.append(local_eigenvector_norm)
+        local_eigenvector_norm = reply.content["arrays"]["LOCAL_EIGENVECTOR_NORM"].numpy()
+        print("Received LOCAL_EIGENVECTOR_NORM:", local_eigenvector_norm.shape)
+        local_eigenvector_norm_list.append(local_eigenvector_norm)
     print("local_eigenvector_norm_list length:", len(local_eigenvector_norm_list))
     
     #-----------------------------------------
@@ -394,40 +283,13 @@ def main(grid: Grid, context: Context) -> None:
         stage = "compute_local_conorm"
         print("Processing vector:", current_vector)
         
-        messages = []
-
-        for node_id in all_node_ids:
-           messages.append(
-                Message(
-                    content=RecordDict({
-                        "config": ConfigRecord({
-                            #"ORTHONORMALISATION_DONE": orthonormalisation_done,
-                            "CURRENT_VECTOR": current_vector,
-                            "stage": stage
-                        }),
-
-                        "arrays": ArrayRecord({
-                            "GLOBAL_EIGENVECTOR_NORM": Array(
-                                np.asarray(global_eigenvector_norm, dtype=np.float64)
-                            )
-                        }),
-
-                    }),
-                    message_type=MessageType.QUERY,
-                    dst_node_id=node_id,
-                )
-            )    
-        replies = grid.send_and_receive(messages)  
-        require_successful_replies(
-        replies,
-        expected_clients,
-        stage="check_row_names",
+        replies = query.send(
+            config={"stage": stage, "CURRENT_VECTOR": current_vector},
+            arrays={"GLOBAL_EIGENVECTOR_NORM": global_eigenvector_norm},
         )
         
         local_conorms_list = []
         for reply in replies:
-            if not reply.has_content():
-               raise RuntimeError("Client returned no content.")
             local_conorms = reply.content["arrays"]["LOCAL_CONORMS"].numpy()
             print("Received LOCAL_CONORMS:", local_conorms.shape)
             local_conorms_list.append(local_conorms)
@@ -441,41 +303,13 @@ def main(grid: Grid, context: Context) -> None:
         #current_vector = current_vector + 1
         
         # // Send global_conorms to all clients and wait for all client responses
-        messages = []
-
-        for node_id in all_node_ids:
-            messages.append(
-                Message(
-                   content=RecordDict({
-                       "config": ConfigRecord({
-                            "stage": "compute_local_norm",
-                            "CURRENT_VECTOR": current_vector
-                        }),
-
-                        "arrays": ArrayRecord({
-                            "GLOBAL_CONORMS": Array(
-                                np.asarray(global_conorms, dtype=np.float64)
-                            )
-                        }),
-
-                    }),
-                    message_type=MessageType.QUERY,
-                    dst_node_id=node_id,
-                )
-            )
-
-        replies = grid.send_and_receive(messages)
-        require_successful_replies(
-        replies,
-        expected_clients,
-        stage="check_row_names",
+        replies = query.send(
+            config={"stage": "compute_local_norm", "CURRENT_VECTOR": current_vector},
+            arrays={"GLOBAL_CONORMS": global_conorms},
         )
 
         local_eigenvector_norm_list = []
         for reply in replies:
-            if not reply.has_content():
-                raise RuntimeError("Client returned no content.")
-            
             local_eigenvector_norm = reply.content["arrays"]["LOCAL_ORTHOGONALISE"].numpy()
             #local_eigenvector_norm = arrays["LOCAL_ORTHOGONALISE"].numpy()      
             #orthonormalisation_done = arrays["ORTHONORMALISATION_DONE"].numpy()      
@@ -505,82 +339,30 @@ def main(grid: Grid, context: Context) -> None:
 
     stage = "normalise_g_upgate_h"
             
-    messages = []
-    for node_id in all_node_ids:
-        messages.append(
-                Message(
-                    content=RecordDict({
-                        "config": ConfigRecord({
-                            "stage": stage
-                        }),
-
-                        "arrays": ArrayRecord({
-                            "GLOBAL_EIGENVECTOR_NORM": Array(
-                                np.asarray(global_eigenvector_norm, dtype=np.float64) 
-                            )
-                        }),
-
-                    }),
-                    message_type=MessageType.QUERY,
-                    dst_node_id=node_id,
-                )
-
-            )
-    
-
-    replies = grid.send_and_receive(messages)
-    require_successful_replies(
-        replies,
-        expected_clients,
-        stage="check_row_names",
+    replies = query.send(
+        config={"stage": stage},
+        arrays={"GLOBAL_EIGENVECTOR_NORM": global_eigenvector_norm},
     )
 
     H_list = []
     for reply in replies:
-            if not reply.has_content():
-               raise RuntimeError("Client returned no content.")
-            h_local = reply.content["arrays"]["H_LOCAL"].numpy()
-            #print("Received LOCAL_ORTHOGONALISE:", local_eigenvector_norm.shape)
-            H_list.append(h_local)
+        h_local = reply.content["arrays"]["H_LOCAL"].numpy()
+        #print("Received LOCAL_ORTHOGONALISE:", local_eigenvector_norm.shape)
+        H_list.append(h_local)
     print("h_local_list length:", len(H_list))
             
     #------------------------------------------------
     # // STEP 8: Perform aggregate local h and finish
     #------------------------------------------------
-    global_H_matrix =  aggregator.aggregate_h2(H_list)
+    global_H_matrix = aggregator.aggregate_h2(H_list)
             
-    messages = []
-    for node_id in all_node_ids:
-        messages.append(
-                    Message(
-                        content=RecordDict({
-                            "config": ConfigRecord({
-                            "stage": "get_h_and_compute_projections"
-                        }),
-
-                        "arrays": ArrayRecord({
-                            "H_GLOBAL": Array(
-                                global_H_matrix.astype(np.float64)
-                            )
-                        }),
-
-                    }),
-                    message_type=MessageType.QUERY,
-                    dst_node_id=node_id,
-                )
-            )
-
-    replies = grid.send_and_receive(messages)
-    require_successful_replies(
-        replies,
-        expected_clients,
-        stage="check_row_names",
+    replies = query.send(
+        config={"stage": "get_h_and_compute_projections"},
+        arrays={"H_GLOBAL": global_H_matrix},
     )
 
     projections_list = []
     for reply in replies:
-        if not reply.has_content():
-                    raise RuntimeError("Client returned no content.")
         projections = reply.content["arrays"]["PROJECTIONS"].numpy()
         #print("Received LOCAL_ORTHOGONALISE:", local_eigenvector_norm.shape)
         projections_list.append(projections)
@@ -592,32 +374,9 @@ def main(grid: Grid, context: Context) -> None:
     #-------------------------------------
     final = aggregator.redistribute_projections(projections_list)
             
-    messages = []
-    for node_id in all_node_ids:
-        messages.append(
-                    Message(
-                        content=RecordDict({
-                            "config": ConfigRecord({
-                            "stage": "share_projections"
-                        }),
-
-                        "arrays": ArrayRecord({
-                            "PROJECTIONS": Array(
-                                final["PROJECTIONS"].astype(np.float64)
-                            )
-                        }),
-
-                    }),
-                    message_type=MessageType.QUERY,
-                    dst_node_id=node_id,
-                )
-            )
-
-    replies = grid.send_and_receive(messages)
-    require_successful_replies(
-        replies,
-        expected_clients,
-        stage="share_projections",
+    replies = query.send(
+        config={"stage": "share_projections"},
+        arrays={"PROJECTIONS": final["PROJECTIONS"]},
     )
     
     print("NUMBER OF REPLIES:", len(replies))
