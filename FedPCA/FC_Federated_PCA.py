@@ -14,7 +14,7 @@ import scipy.linalg as la
 from . import shared_functions as sh
 import shutil
 from scipy.sparse import linalg as lsa
-from .utils import get_svds_seed
+from .utils import get_svds_seed, data_print
 
 class FCFederatedPCA:
     def __init__(self, k=None, n_iter=None):
@@ -154,7 +154,7 @@ class FCFederatedPCA:
         self.progress = 0.2
         self.covariance = np.dot(self.tabdata.scaled, self.tabdata.scaled.T)
         print('TABDATA SCALED')
-        print(self.tabdata.scaled)
+        data_print(self.tabdata.scaled)
         self.k = self.pca.k
         self.out = {COParams.REDCOV.n: self.covariance}
 
@@ -167,14 +167,14 @@ class FCFederatedPCA:
 
     def select_rows(self, incoming):
         subset = incoming[COParams.ROW_NAMES.n]
-        print(subset)
+        data_print(subset)
         d = {k: v for v, k in enumerate(self.tabdata.rows)}
         index = []
         for elem in subset:
             if elem in d:
                 index.append(d[elem])
         print('INDEX')
-        print(index)
+        data_print(index)
         self.tabdata.scaled = self.tabdata.scaled[index,:]
         self.tabdata.rows = self.tabdata.rows[index]
         self.tabdata.row_count = len(self.tabdata.rows)

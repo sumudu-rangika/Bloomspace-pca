@@ -16,6 +16,7 @@ import pydantic
 from .grid_utils import broadcast_all
 from .FC_Federated_PCA import FCFederatedPCA
 from .Aggregator_FC_Federated_PCA import AggregatorFCFederatedPCA
+from .utils import data_print
 
 app = ServerApp()
 
@@ -167,7 +168,7 @@ def main(grid: Grid, context: Context) -> None:
     for reply in replies:
             sum_of_sqr = reply.content["arrays"]["sum_of_sqrs"].numpy()  
             sum_of_sqrs.append(sum_of_sqr)
-    print("sum of sqrs from clients:", sum_of_sqrs)
+    data_print("sum of sqrs from clients:", sum_of_sqrs)
 
     aggregate_results = aggregator.compute_std(sum_of_sqrs)
 
@@ -370,7 +371,7 @@ def main(grid: Grid, context: Context) -> None:
         #print("Received LOCAL_ORTHOGONALISE:", local_eigenvector_norm.shape)
         projections_list.append(projections)
         print("projections_list length:", len(projections_list))
-    print(projections_list)
+    data_print(projections_list)
      
     #-------------------------------------
     # // STEP 9: Perform share projections
@@ -385,8 +386,8 @@ def main(grid: Grid, context: Context) -> None:
     print("NUMBER OF REPLIES:", len(replies))
     for i, reply in enumerate(replies):
         print(f"REPLY {i}:")
-        print(reply)
-        print("CONTENT:", reply.content)
+        data_print(reply)
+        data_print("CONTENT:", reply.content)
     
     finished_clients = 0
     for reply in replies:
