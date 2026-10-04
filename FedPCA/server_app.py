@@ -57,9 +57,12 @@ class Query:
         ]
 
         replies = self.grid.send_and_receive(messages)
-        # TODO: require_successful_replies needs a list which is problematic.
-        #       A large request might not  be sufficent
-        replies = list(replies)
+        # TODO: require_successful_replies and sorting force materializing replies into a list in memory,
+        #       which is problematic for large request counts where streaming/generators are preferred.
+        #       However, sorting deterministically by partition ID is strictly enforced because:
+        #       1) Floating-point addition is non-associative, causing numerical drift across aggregation rounds.
+        #       2) Global projections (projections.csv.all) concatenation requires a fixed, reproducible client order.
+        replies = sorted(replies, key=lambda r: int(r.content["config"]["partition_id"]))
         self._require_successful_replies(replies, config)
 
         return replies

@@ -14,6 +14,7 @@ import scipy.linalg as la
 from . import shared_functions as sh
 import shutil
 from scipy.sparse import linalg as lsa
+from .utils import get_svds_seed
 
 class FCFederatedPCA:
     def __init__(self, k=None, n_iter=None):
@@ -396,7 +397,7 @@ class FCFederatedPCA:
     def init_reduced(self):
         H_stack = np.concatenate(self.pca.H_list, axis=1)
         tempo_k = (H_stack.shape[1] - 1)
-        H, S, G = lsa.svds(H_stack, k=tempo_k)
+        H, S, G = lsa.svds(H_stack, k=tempo_k, rng=get_svds_seed())
         H = np.flip(H, axis=1).T
         self.pca.reduced = np.dot(H, self.tabdata.scaled)
         self.pca.reduced_covariance = np.dot(self.pca.reduced, self.pca.reduced.T)

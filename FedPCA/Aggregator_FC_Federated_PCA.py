@@ -1,4 +1,5 @@
 from .FC_Federated_PCA import FCFederatedPCA
+from .utils import get_svds_seed
 import  numpy as np
 from .Steps import Step
 import scipy as sc
@@ -223,7 +224,7 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         if self.k >= min(global_cov.shape):
             print('resetting k')
             self.k = min(global_cov.shape) - 1
-        u,s,v = lsa.svds(global_cov, k=self.k)
+        u, s, v = lsa.svds(global_cov, k=self.k, rng=get_svds_seed())
         u = np.flip(u, axis=1)
         #self.out = {COParams.U.n: u}
         return u

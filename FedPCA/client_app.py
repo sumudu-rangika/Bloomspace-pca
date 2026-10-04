@@ -16,7 +16,51 @@ from .SVD import SVD
 
 # Flower ClientApp
 app = ClientApp()
-pca = FCFederatedPCA()
+
+pca : Optional[FCFederatedPCA] = None
+
+def init_pca(partition_id: int, k: int, n_iter: int):
+    global pca
+    pca = FCFederatedPCA()
+
+    # Configure client-specific output directory once
+    pca.setup_client_output(partition_id)
+
+    print(
+        f"Client {partition_id} output directory: "
+        f"{pca.output_dir}"
+    )
+
+    print(f"Loading dataset for client {partition_id}")
+
+    pca.df, pca.tabdata = load_dataset(partition_id)
+    print("dataset loaded")
+    print(f"df shape: {pca.df.shape}")
+    print(f"TabData shape: {pca.tabdata.data.shape}")
+
+    pca.k = k
+    pca.n_iter = n_iter
+
+        # // Create the SVD object ONCE
+    print("..... before SVD init")
+    if pca.pca is None:
+        pca.pca = SVD(
+            H=None,
+            G=None,
+            S=None,
+            tabdata=pca.tabdata,
+            k=pca.k,
+        )
+        print(f"..... SVD initialized for {partition_id=}")
+
+    # // Each client load dataset only once
+    print(
+        f"PID={os.getpid()}, "
+        f"partition={partition_id}, "
+        f"pca_id={id(pca)} "
+        f"output_dir={pca.output_dir}"
+    )
+
 
 
 def config_reply(reply_to: Message, stage: str):
@@ -30,6 +74,7 @@ def config_reply(reply_to: Message, stage: str):
         records = RecordDict()
         records["config"] = ConfigRecord({
             "stage": stage,
+            "partition_id": int(pca.client_id),
             **(config or {}),
         })
 
@@ -47,64 +92,22 @@ def config_reply(reply_to: Message, stage: str):
 
     return reply
 
+
 @app.query()
 def query(msg: Message, context: Context):
     """ Client receives the initial message from the Server App; Starting the Client App """
 
-    stage = str(msg.content["config"]["stage"])
-    # Flower's partition ID identifies the simulated node
-    partition_id = int(context.node_config["partition-id"])
-
+    config = msg.content["config"]
+    stage = str(config["stage"])
     reply = config_reply(msg, stage)
-
-    # // Each client load dataset only once
-    print(
-        f"PID={os.getpid()}, "
-        f"partition={partition_id}, "
-        f"pca_id={id(pca)} "
-        f"output_dir={pca.output_dir}"
-    )
-
-    # Configure client-specific output directory once
-    if pca.client_id is None:
-        pca.setup_client_output(partition_id)
-
-        print(
-            f"Client {partition_id} output directory: "
-            f"{pca.output_dir}"
-        )
-		
-    if pca.tabdata is None:
-
-        print(f"Loading dataset for client {partition_id}")
-       
-        pca.df, pca.tabdata = load_dataset(partition_id) 
-        print("dataset loaded")
-        print(f"df shape: {pca.df.shape}")
-        print(f"TabData shape: {pca.tabdata.data.shape}")
-        
-        k = int(msg.content["config"]["k"])
-        n_iter = int(msg.content["config"]["n_iter"])
-
-        pca.k = k
-        pca.n_iter = n_iter    
-
-    # // Create the SVD object ONCE
-    print("..... before SVD init")
-    if pca.pca is None:
-        pca.pca = SVD(
-                H=None,
-                G=None,
-                S=None,
-                tabdata=pca.tabdata,
-                k=pca.k,
-        )
-        print(f"..... SVD initialized for partition_id: {context.node_config['partition-id']}")
 
     #-------------------------------------------------------
     # // Preprocessing - read input files & collect metadata 
     #-------------------------------------------------------
     if stage == "check_row_names":
+        partition_id = int(context.node_config["partition-id"])
+        init_pca(partition_id, int(config["k"]), int(config["n_iter"]))
+
         result = pca.read_input_files(pca.tabdata)
         arrays = {
             "SAMPLE_COUNT": result["SAMPLE_COUNT"],
