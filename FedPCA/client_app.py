@@ -4,6 +4,7 @@ import os
 import warnings
 import numpy as np
 import hashlib
+from typing import Optional
 from flwr.app import Context, Message, MetricRecord, RecordDict, ArrayRecord, ConfigRecord
 from flwr.clientapp import ClientApp
 from .task import load_dataset
@@ -17,13 +18,44 @@ from .SVD import SVD
 app = ClientApp()
 pca = FCFederatedPCA()
 
+
+def config_reply(reply_to: Message, stage: str):
+    """Factory returning a reply callable with stage and partition_id automatically included."""
+    def reply(
+        arrays: Optional[dict] = None,
+        metadata: Optional[dict] = None,
+        metrics: Optional[dict] = None,
+        config: Optional[dict] = None,
+    ) -> Message:
+        records = RecordDict()
+        records["config"] = ConfigRecord({
+            "stage": stage,
+            **(config or {}),
+        })
+
+        if arrays:
+            records["arrays"] = ArrayRecord({
+                k: v if isinstance(v, Array) else Array(np.asarray(v))
+                for k, v in arrays.items()
+            })
+        if metadata:
+            records["metadata"] = ConfigRecord(metadata)
+        if metrics:
+            records["metrics"] = MetricRecord(metrics)
+
+        return Message(content=records, reply_to=reply_to)
+
+    return reply
+
 @app.query()
 def query(msg: Message, context: Context):
     """ Client receives the initial message from the Server App; Starting the Client App """
 
-    stage = msg.content["config"]["stage"]
+    stage = str(msg.content["config"]["stage"])
     # Flower's partition ID identifies the simulated node
     partition_id = int(context.node_config["partition-id"])
+
+    reply = config_reply(msg, stage)
 
     # // Each client load dataset only once
     print(
@@ -74,41 +106,17 @@ def query(msg: Message, context: Context):
     #-------------------------------------------------------
     if stage == "check_row_names":
         result = pca.read_input_files(pca.tabdata)
-        
-        sample_count = result["SAMPLE_COUNT"]
-        nan_count = result["NAN"]
+        arrays = {
+            "SAMPLE_COUNT": result["SAMPLE_COUNT"],
+            "NAN": result["NAN"],
+        }
+        metadata = {
+            "feature_hash": hash_feature_index(pca.df),
+            "n_features": int(pca.df.shape[0]),
+        }
 
-        metadata = ConfigRecord(
-            {
-                "feature_hash": hash_feature_index(pca.df),
-                "n_features": int(pca.df.shape[0]),
-            }
-        )
-
-        print(
-            f"Client {partition_id}: {pca.df.shape[0]} features, "
-            f"feature hash = {metadata['feature_hash']}"
-        )
-
-        arrays = ArrayRecord({
-            "SAMPLE_COUNT": Array(
-                np.asarray(sample_count, dtype=np.int64)
-            ),
-            "NAN": Array(
-                np.asarray(nan_count, dtype=np.int64)
-            ),
-        })
-        
-        return Message(
-            content=RecordDict({
-                "config": ConfigRecord({
-                    "stage": stage
-                }),
-                "arrays": arrays,
-                "metadata": metadata,
-            }),
-            reply_to=msg,
-        )
+        print(f"Client {partition_id}: {pca.df.shape[0]} features, {metadata['feature_hash']=}")
+        return reply(arrays=arrays, metadata=metadata)
 
     #----------------------------------------------------------------
     # // Preprocessing - compute mean for each feature across samples 
@@ -116,20 +124,8 @@ def query(msg: Message, context: Context):
     elif stage == "compute_means":
         local_sums = pca.compute_sums()
 	
-        arrays = ArrayRecord({
-            "local_sums": Array(np.asarray(local_sums, dtype=np.float64)),
-            #"col_count": Array(np.asarray(col_count, dtype=np.float64)),
-        })
-
-        return Message(
-            content=RecordDict({
-                "config": ConfigRecord({
-                    "stage": stage
-                }),
-                "arrays": arrays,
-            }),
-            reply_to=msg,
-        )
+        #"col_count": col_count,
+        return reply(arrays={"local_sums": local_sums})
     
     #-----------------------------------------------------------------------
     # // Preprocessing - compute sum of sqrs for each feature across samples
@@ -139,19 +135,7 @@ def query(msg: Message, context: Context):
         result = pca.compute_sum_of_squares(global_mean)
 
         sum_of_sqrs = result["SUM_OF_SQUARES"]        
-        arrays = ArrayRecord({
-            "sum_of_sqrs": Array(np.asarray(sum_of_sqrs, dtype=np.float64)),
-        })
-
-        return Message(
-            content=RecordDict({
-                "config": ConfigRecord({
-                    "stage": stage
-                }),
-                "arrays": arrays,
-            }),
-            reply_to=msg,
-        )
+        return reply(arrays={"sum_of_sqrs": sum_of_sqrs})
     
     #-------------------------------------------------------------------------------------------------------------------
     # // Preprocessing - perform centering, mean imputation, scaling, select highly variable features to standadise data
@@ -174,19 +158,7 @@ def query(msg: Message, context: Context):
         result = pca.apply_scaling(incoming_data, highly_variable=True)
         print("Scaled data shape:", pca.tabdata.scaled.shape)
 
-        arrays = ArrayRecord({
-            "tabdata_scaled_shape": Array(np.asarray(result, dtype=np.float64)),
-        })
-
-        return Message(
-            content=RecordDict({
-                "config": ConfigRecord({
-                    "stage": stage
-                }),
-                "arrays": arrays,
-            }),
-            reply_to=msg,
-        )
+        return reply(arrays={"tabdata_scaled_shape": result})
 
     #--------------------------
     # // Start power iterations
@@ -199,19 +171,7 @@ def query(msg: Message, context: Context):
 
         result = pca.update_h(H_global, stage)
 
-        arrays = ArrayRecord({
-            "H_LOCAL": Array(np.asarray(result, dtype=np.float64))
-        })
-
-        return Message(
-            content=RecordDict({
-                "config": ConfigRecord({
-                    "stage": stage
-                }),
-                "arrays": arrays,
-            }),
-            reply_to=msg,
-        )
+        return reply(arrays={"H_LOCAL": result})
 
     #----------------------
     # // Reduced covariance
@@ -222,19 +182,7 @@ def query(msg: Message, context: Context):
 
         result = pca.update_h(H_global, stage)
 
-        arrays = ArrayRecord({
-            "REDUCED_COV": Array(np.asarray(result, dtype=np.float64))
-        })
-
-        return Message(
-            content=RecordDict({
-                "config": ConfigRecord({
-                    "stage": stage
-                }),
-                "arrays": arrays,
-            }),
-            reply_to=msg,
-        )
+        return reply(arrays={"REDUCED_COV": result})
 
     #--------------------------------------------------------------------------------
     # // Compute local g and compute local eigenvector norm (start of Gram Algorithm)
@@ -247,19 +195,10 @@ def query(msg: Message, context: Context):
         pca_G = pca.project_u(u_global)
         local_eigenvector_norm = pca.compute_local_eigenvector_norm(current_vector)
 
-        arrays = ArrayRecord({
-            "LOCAL_EIGENVECTOR_NORM": Array(np.asarray(local_eigenvector_norm["LOCAL_EIGENVECTOR_NORM"], dtype=np.float64))
-        })
         print("compute_final_h/project_u() stage finished") 
         
-        return Message(
-            content=RecordDict({
-                "config": ConfigRecord({
-                    "stage": stage
-                }),
-                "arrays": arrays,
-            }),
-            reply_to=msg,
+        return reply(
+            arrays={"LOCAL_EIGENVECTOR_NORM": local_eigenvector_norm["LOCAL_EIGENVECTOR_NORM"]}
         )
     
     #------------------------
@@ -272,20 +211,10 @@ def query(msg: Message, context: Context):
         print("STEP 8: received GLOBAL_EIGENVECTOR_NORM")
 
         local_conorms = pca.calculate_local_vector_conorms(global_eigenvector_norm, current_vector)
-        
-        arrays = ArrayRecord({
-            "LOCAL_CONORMS": Array(np.asarray(local_conorms["LOCAL_CONORMS"], dtype=np.float64))
-        })
         print("STEP 9: compute local_conorms finished")
 
-        return Message(
-            content=RecordDict({
-                "config": ConfigRecord({
-                    "stage": stage
-                }),
-                "arrays": arrays,
-            }),
-            reply_to=msg,
+        return reply(
+            arrays={"LOCAL_CONORMS": local_conorms["LOCAL_CONORMS"]}
         )
     
     #----------------------
@@ -302,24 +231,15 @@ def query(msg: Message, context: Context):
         #local_eigenvector_norm = result["LOCAL_EIGENVECTOR_NORM"]
         #orthonormalisation_done = result["ORTHONORMALISATION_DONE"]        
  
-        #arrays = ArrayRecord({
-        #    "LOCAL_ORTHOGONALISE": Array(np.asarray(local_eigenvector_norm, dtype=np.float64)),
-        #    "ORTHONORMALISATION_DONE": Array(np.asarray(orthonormalisation_done, dtype=np.bool_))
-        #})        
+        #arrays = {
+        #    "LOCAL_ORTHOGONALISE": local_eigenvector_norm,
+        #    "ORTHONORMALISATION_DONE": orthonormalisation_done,
+        #}        
 
-        arrays = ArrayRecord({
-            "LOCAL_ORTHOGONALISE": Array(np.asarray(local_eigenvector_norm["LOCAL_EIGENVECTOR_NORM"], dtype=np.float64))
-        })
         #print("STEP 9: compute  finished")
     
-        return Message(
-            content=RecordDict({
-                "config": ConfigRecord({
-                    "stage": stage
-                }),
-                "arrays": arrays,
-            }),
-            reply_to=msg,
+        return reply(
+            arrays={"LOCAL_ORTHOGONALISE": local_eigenvector_norm["LOCAL_EIGENVECTOR_NORM"]}
         )
 
     #------------
@@ -330,19 +250,7 @@ def query(msg: Message, context: Context):
         pca.normalise_orthogonalised_matrix(global_eigenvector_norm)
         h_local = pca.send_h()
 
-        arrays = ArrayRecord({
-            "H_LOCAL": Array(np.asarray(h_local["H_LOCAL"], dtype=np.float64))
-        })
-
-        return Message(
-            content=RecordDict({
-                "config": ConfigRecord({
-                    "stage": stage
-                }),
-                "arrays": arrays,
-            }),
-            reply_to=msg,
-        )
+        return reply(arrays={"H_LOCAL": h_local["H_LOCAL"]})
     
     #-----------------------
     # // compute projections
@@ -352,19 +260,7 @@ def query(msg: Message, context: Context):
         pca.save_h(global_H_matrix)
         projections = pca.compute_projections()
 
-        arrays = ArrayRecord({
-            "PROJECTIONS": Array(np.asarray(projections, dtype=np.float64))
-        })
-        
-        return Message(
-            content=RecordDict({
-                "config": ConfigRecord({
-                    "stage": stage
-                }),
-                "arrays": arrays,
-            }),
-            reply_to=msg,
-        )
+        return reply(arrays={"PROJECTIONS": projections})
 
     #---------------------
     # // share projections 
@@ -390,32 +286,14 @@ def query(msg: Message, context: Context):
         # pca.copy_input_to_output()
 
         #tell server that this client finished
-        return Message(
-                content=RecordDict({
-                    "metrics": MetricRecord({
-                        "FINISHED": 1.0,
-                    })
-                }),
-                reply_to=msg,
-        )
+        return reply(metrics={"FINISHED": 1.0})
 
 
     else:
         raise ValueError(f"Unknown stage {stage}")
 
-#    return Message(
-#            content=RecordDict({
-#                "config": ConfigRecord({
-#                    "stage": stage
-#                }),
-#                #"arrays": ArrayRecord({
-#                #    "H_LOCAL": Array(H_local)
-#                "arrays": arrays,
-
-#            }),
-#            reply_to=msg
-
-#    )
+#    eturn message(arrays={"H_LOCAL": H_local})
+#    return message(arrays=arrays)
 
 
 def hash_feature_index(df) -> str:
