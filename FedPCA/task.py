@@ -4,16 +4,18 @@ from pathlib import Path
 import pandas as pd
 from .TabData import TabData
 
+DATA = Path("./data")
+
 DATASETS = [
 #    Path("/PROJECTS/GOE/TGP_HGDP/testData_1transposed.tsv.gz"),
 #    Path("/PROJECTS/GOE/TGP_HGDP/testData_2transposed.tsv.gz"),
 #    Path("/PROJECTS/GOE/TGP_HGDP/testData_3transposed.tsv.gz"),
 #    Path("/PROJECTS/GOE/TGP_HGDP/testData_4transposed.tsv.gz"),
 
-     Path("/Users/sumudusamarasinghe/Documents/Flwr_FedPCA/FedPCA/data/testData_1transposed.tsv.gz"),
-     Path("/Users/sumudusamarasinghe/Documents/Flwr_FedPCA/FedPCA/data/testData_2transposed.tsv.gz"),
-     Path("/Users/sumudusamarasinghe/Documents/Flwr_FedPCA/FedPCA/data/testData_3transposed.tsv.gz"),
-     Path("/Users/sumudusamarasinghe/Documents/Flwr_FedPCA/FedPCA/data/testData_4transposed.tsv.gz"),    
+    DATA / "testData_1transposed.tsv.gz",
+    DATA / "testData_2transposed.tsv.gz",
+    DATA / "testData_3transposed.tsv.gz",
+    DATA / "testData_4transposed.tsv.gz",
 ]
 
 def load_dataset(partition_id: int):

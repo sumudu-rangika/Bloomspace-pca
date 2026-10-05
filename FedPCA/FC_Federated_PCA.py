@@ -14,6 +14,7 @@ import scipy.linalg as la
 from . import shared_functions as sh
 import shutil
 from scipy.sparse import linalg as lsa
+from .utils import get_svds_seed, data_print
 
 class FCFederatedPCA:
     def __init__(self, k=None, n_iter=None):
@@ -70,7 +71,7 @@ class FCFederatedPCA:
     def setup_client_output(self, client_id):
          self.client_id = str(client_id)
 
-         base_output_dir = ("/Users/sumudusamarasinghe/Documents/Flwr_FedPCA/FedPCA4/FedPCA/output_dir")
+         base_output_dir = ("./FedPCA/output_dir")
 
          self.output_dir = os.path.join(base_output_dir, f"client_{self.client_id}")
 
@@ -153,7 +154,7 @@ class FCFederatedPCA:
         self.progress = 0.2
         self.covariance = np.dot(self.tabdata.scaled, self.tabdata.scaled.T)
         print('TABDATA SCALED')
-        print(self.tabdata.scaled)
+        data_print(self.tabdata.scaled)
         self.k = self.pca.k
         self.out = {COParams.REDCOV.n: self.covariance}
 
@@ -166,14 +167,14 @@ class FCFederatedPCA:
 
     def select_rows(self, incoming):
         subset = incoming[COParams.ROW_NAMES.n]
-        print(subset)
+        data_print(subset)
         d = {k: v for v, k in enumerate(self.tabdata.rows)}
         index = []
         for elem in subset:
             if elem in d:
                 index.append(d[elem])
         print('INDEX')
-        print(index)
+        data_print(index)
         self.tabdata.scaled = self.tabdata.scaled[index,:]
         self.tabdata.rows = self.tabdata.rows[index]
         self.tabdata.row_count = len(self.tabdata.rows)
@@ -396,7 +397,7 @@ class FCFederatedPCA:
     def init_reduced(self):
         H_stack = np.concatenate(self.pca.H_list, axis=1)
         tempo_k = (H_stack.shape[1] - 1)
-        H, S, G = lsa.svds(H_stack, k=tempo_k)
+        H, S, G = lsa.svds(H_stack, k=tempo_k, rng=get_svds_seed())
         H = np.flip(H, axis=1).T
         self.pca.reduced = np.dot(H, self.tabdata.scaled)
         self.pca.reduced_covariance = np.dot(self.pca.reduced, self.pca.reduced.T)

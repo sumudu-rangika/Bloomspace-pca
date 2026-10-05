@@ -1,4 +1,5 @@
 from .FC_Federated_PCA import FCFederatedPCA
+from .utils import get_svds_seed, data_print
 import  numpy as np
 from .Steps import Step
 import scipy as sc
@@ -34,7 +35,7 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         -------
 
         '''
-        print(incoming)
+        data_print(incoming)
         mysample_count = 0
         myintersect = set(incoming[0][COParams.ROW_NAMES.n])
 
@@ -54,7 +55,7 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
             if fract<=self.max_nan_fraction:
                 select.append(n)
 
-        print(select)
+        data_print(select)
         myintersect = myintersect.intersection(set(select))
         self.total_sampels = mysample_count
         self.out = {COParams.PCS.n: self.k, COParams.SEND_PROJ: self.send_projections}
@@ -65,12 +66,12 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         for n in newrownames:
             values_per_row.append(mysample_count-nandict[n])
         self.values_per_row = values_per_row
-        print(newrownames)
-        print(values_per_row)
+        data_print(newrownames)
+        data_print(values_per_row)
         print('[API] [COORDINATOR] row names identified!')
 
     def compute_means(self, local_sums):
-        print(local_sums)
+        data_print(local_sums)
         my_sums = []
         my_samples = self.total_samples
         for local_sum in local_sums:
@@ -82,7 +83,7 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         my_sums = my_sums / my_samples
         #my_sums = my_sums/self.values_per_row
         print('SUMS')
-        print(my_sums)
+        data_print(my_sums)
         print("TOTAL_SAMPLES:", my_samples)
         self.out = {"MEANS" : my_sums }
         self.number_of_samples = my_samples
@@ -92,7 +93,7 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
     def compute_std(self, sum_of_sqrs):
         my_ssq  = []
         for s in sum_of_sqrs:
-            print(s)
+            data_print(s)
             my_ssq.append(s)
         my_ssq = np.stack(my_ssq)
         my_ssq = np.nansum(my_ssq, axis=0)
@@ -216,20 +217,20 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         #print(self.k)
         print("my samples ................", self.total_samples)
         print('Global cov')
-        print(global_cov)
+        data_print(global_cov)
         print("self.k:", self.k)
         print("type(self.k):", type(self.k))
         print("global_cov.shape:", global_cov.shape)
         if self.k >= min(global_cov.shape):
             print('resetting k')
             self.k = min(global_cov.shape) - 1
-        u,s,v = lsa.svds(global_cov, k=self.k)
+        u, s, v = lsa.svds(global_cov, k=self.k, rng=get_svds_seed())
         u = np.flip(u, axis=1)
         #self.out = {COParams.U.n: u}
         return u
 
     def aggregate_eigenvector_norms(self, local_eigenvector_norm_list):
-        print(local_eigenvector_norm_list)
+        data_print(local_eigenvector_norm_list)
         eigenvector_norm = 0
         for v in local_eigenvector_norm_list:
             eigenvector_norm = eigenvector_norm + v
@@ -250,7 +251,7 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
     
     def aggregate_conorms(self, local_conorms_list):
         print('aggregating co norms')
-        print(local_conorms_list)
+        data_print(local_conorms_list)
         if self.use_smpc:
             #conorms = np.array(incoming[0][COParams.LOCAL_CONORMS.n])
             conorms = np.array(local_conorms_list[0], dtype=np.float64)

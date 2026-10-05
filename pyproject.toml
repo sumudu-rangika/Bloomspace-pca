@@ -9,6 +9,7 @@ dependencies = [
     "flwr[simulation]>=1.29",
     "numpy",
     "pandas",
+    "scipy>=1.18.1",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -22,12 +23,12 @@ serverapp = "FedPCA.server_app:app"
 clientapp = "FedPCA.client_app:app"
 
 [tool.flwr.app.config]
-expected-clients = 2
-num-server-rounds = 3
-#fraction-sample = 1.0
+expected_clients = 2
+num_server_rounds = 3
+#fraction_sample = 1.0
 num_components = 10
 n_iter = 5
-random-seed = 42
+random_seed = 42
 
 #[tool.flwr.federations.local-simulation]
 #options.num-supernodes = 4
