@@ -6,21 +6,37 @@ export FLWR_DISABLE_RUNTIME_DEPENDENCY_INSTALLATION=1
 export FLWR_LOG_LEVEL=DEBUG
 export SVDS_RANDOM_STATE=42
 
-flwr run . --stream
+DATA_DIR="${DATA_DIR:-./dataset/test_data}"
+# DATA_DIR="${DATA_DIR:-./dataset/WP6/T6.1/TGP_testdata}"
+OUTPUT_DIR="${OUTPUT_DIR:-./FedPCA/output_dir}"
+EXPECTED_DIR="$DATA_DIR/expected_output"
 
-echo -e "\n=== Verifying results ==="
-fail=0
-for exp in data/expected_output/*/*; do
-    rel="${exp#data/expected_output/}"
-    act="FedPCA/output_dir/${rel/_\///}"
-    [ -f "$act" ] || act="FedPCA/output_dir/$rel"
+flwr run . --stream --run-config "data-dir=\"$DATA_DIR\"" --run-config "output-dir=\"$OUTPUT_DIR\""
 
-    if cmp -s "$exp" "$act"; then
-        echo "✅ MATCH: $rel"
-    else
-        echo "❌ DIFF:  $rel"
-        fail=1
-    fi
+SHARED_FILES=(
+    means_file.csv
+    stds_file.csv
+    eigenvalue.csv
+    left_eigenvector.csv
+    projections.csv.all
+)
+
+UNIQUE_FILES=(
+    scaled_data.csv
+    right_eigenvector.csv
+    projections.csv
+)
+
+echo "=== 1. Shared Global Outputs ==="
+for f in "${SHARED_FILES[@]}"; do
+    cmp -s "$OUTPUT_DIR/client_0/$f" "$OUTPUT_DIR/client_1/$f" || { echo "❌ Client mismatch: $f"; exit 1; }
+    .venv/bin/python compare_results.py "$EXPECTED_DIR/client_0/$f" "$OUTPUT_DIR/client_0/$f" --label "$f"
 done
 
-[ $fail -eq 0 ] && echo "🎉 All outputs match!" || exit 1
+echo -e "\n=== 2. Unique Outputs ==="
+for f in "${UNIQUE_FILES[@]}"; do
+    .venv/bin/python compare_results.py "$EXPECTED_DIR/client_0/$f" "$OUTPUT_DIR/client_0/$f" --label "$f [client_0]"
+    .venv/bin/python compare_results.py "$EXPECTED_DIR/client_1/$f" "$OUTPUT_DIR/client_1/$f" --label "$f [client_1]"
+done
+
+echo -e "\n🎉 All outputs match!"
