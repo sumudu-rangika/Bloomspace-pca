@@ -1,6 +1,7 @@
 # server_app.py
 
 import time
+from collections import UserDict
 from collections.abc import Iterable
 from logging import INFO
 from typing import Optional
@@ -13,74 +14,38 @@ from flwr.common import Array
 from flwr.serverapp import Grid, ServerApp
 import pydantic
 
-from .grid_utils import broadcast_all
+from .grid_utils import Broadcast
 from .FC_Federated_PCA import FCFederatedPCA
 from .Aggregator_FC_Federated_PCA import AggregatorFCFederatedPCA
 from .utils import data_print
+from .secagg import SecureSum
 
 app = ServerApp()
 
 class RunConfig(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(
+        extra="ignore",
+        alias_generator=lambda s: s.replace("_", "-"),
+        populate_by_name=True,
+    )
+
     expected_clients: int = pydantic.Field(ge=2)
     num_components: int
     n_iter: int = pydantic.Field(gt=0)
     random_seed: int
+
     # centering_tolerance: float
     # h_orthonormality_tolerance: float
 
-    @property
-    def k(self):
-        return self.num_components
+    secagg_mode: str
+    secagg_clipping_range_mean: float
+    secagg_clipping_range_var: float
+    secagg_clipping_range_power: float
+    secagg_clipping_range_redcov: float
+    secagg_clipping_range_gram_schmidt: float
 
 
-class Query:
 
-    def __init__(self, grid: Grid,  rc: RunConfig, all_node_ids: list[int]):
-        self.grid = grid
-        self.rc = rc
-        self.all_node_ids = all_node_ids
-
-    def send(self, config: Optional[dict] = None, arrays: Optional[dict] = None) -> list[Message]:
-        assert config or arrays, "Either config or arrays is required."
-
-        content = {}
-        if config:
-            content["config"] = ConfigRecord(config)
-        if arrays:
-            content["arrays"] = ArrayRecord({
-                k: v if isinstance(v, Array) else Array(np.asarray(v))
-                for k, v in arrays.items()
-            })
-
-        messages = [
-            Message(content=RecordDict(content), message_type=MessageType.QUERY, dst_node_id=i)
-            for i in self.all_node_ids
-        ]
-
-        replies = self.grid.send_and_receive(messages)
-        # TODO: require_successful_replies and sorting force materializing replies into a list in memory,
-        #       which is problematic for large request counts where streaming/generators are preferred.
-        #       However, sorting deterministically by partition ID is strictly enforced because:
-        #       1) Floating-point addition is non-associative, causing numerical drift across aggregation rounds.
-        #       2) Global projections (projections.csv.all) concatenation requires a fixed, reproducible client order.
-        replies = sorted(replies, key=lambda r: int(r.content["config"]["partition_id"]))
-        self._require_successful_replies(replies, config)
-
-        return replies
-
-    def _require_successful_replies(self, replies: list[Message], config: Optional[dict] = None) -> None:
-        """Fail immediately if any required client reply is absent or erroneous."""
-        stage = config["stage"]
-        expected_clients = self.rc.expected_clients
-        errors = sum(reply.has_error() for reply in replies)
-        successes = len(replies) - errors
-        if successes != expected_clients:
-            err_msg = f"'{stage=}' received {successes}/{expected_clients} successful replies ({errors} errors)"
-            raise RuntimeError(err_msg)
-
-        for reply in replies:
-            if not reply.has_content():
-                raise RuntimeError("Client returned no content.")
 
 @app.main()
 def main(grid: Grid, context: Context) -> None:
@@ -96,33 +61,31 @@ def main(grid: Grid, context: Context) -> None:
     print("👋 Hello from the ServerApp! Server Started..........")
 
     rc = RunConfig(**context.run_config)
-
-    expected_clients = rc.expected_clients
     k = rc.num_components
-    n_iter = rc.n_iter
 
     # TODO: this all_node_ids looks problematic (not anyone can be part of federation rounds)
-    all_node_ids = wait_for_exactly_n_clients(grid, expected_clients)
-    query = Query(grid, rc, all_node_ids)
+    all_node_ids = wait_for_exactly_n_clients(grid, rc.expected_clients)
+    broadcast = Broadcast(grid, all_node_ids)
+    aggregate = SecureSum(broadcast, mode=rc.secagg_mode)
+    print(f"[server] secure aggregation: mode={rc.secagg_mode!r}")
 
-    aggregator = AggregatorFCFederatedPCA(k=k, n_iter=n_iter)
+    aggregator = AggregatorFCFederatedPCA(k=k, n_iter=rc.n_iter)
 
     #------------------------------------------------------------------------
     # // STEP 1: Feature validation (every site must share the same features)
     #------------------------------------------------------------------------
     # Send an initialisation message to every client requesting information about the features for validation across all clients
+    replies = broadcast.send("pca::check_row_names", config={"k": k, "n_iter": rc.n_iter})
 
-    replies = query.send(config={"stage": "check_row_names", "k": k, "n_iter": n_iter})
-
-    n_features = validate_feature_alignment(replies, expected_clients)
+    n_features = validate_feature_alignment(replies, rc.expected_clients)
     total_samples = 0
     #nans = []
     for reply in replies:
-            sample_count = reply.content["arrays"]["SAMPLE_COUNT"].numpy()
-            #nan = reply.content["arrays"]["NAN"].numpy()
+        sample_count = reply.content["arrays"]["SAMPLE_COUNT"].numpy()
+        #nan = reply.content["arrays"]["NAN"].numpy()
 
-            total_samples += np.sum(sample_count)
-            #nans.append(nan)
+        total_samples += np.sum(sample_count)
+        #nans.append(nan)
 
     #assign total_samples parameter to aggregator
     aggregator.total_samples = total_samples
@@ -135,54 +98,33 @@ def main(grid: Grid, context: Context) -> None:
     # // STEP 2: Federated global mean calculation
     #---------------------------------------------
     #Receive local feature sums from clients, aggregate and broadcast global feature means to all clients 
-    replies = query.send(config={"stage": "compute_means"})
+    sum_x = aggregate("pca::compute_means", clipping_range=rc.secagg_clipping_range_mean)
+    global_mean = aggregator.compute_means([sum_x])["MEANS"]
 
-    local_sums = []
-    for reply in replies:
-            local_sum = reply.content["arrays"]["local_sums"].numpy()
-            local_sums.append(local_sum)
-    #print("local_sums:", local_sums)
-
-    aggregate_result = aggregator.compute_means(local_sums)
-    print("aggregate MEANS shape:", aggregate_result["MEANS"].shape)
-    print("aggregate MEANS size:", aggregate_result["MEANS"].size)
-    aggregate_sum = aggregate_result["MEANS"]
     log(
         INFO,
         "Global mean computed: shape=%s, min=%.6g, max=%.6g",
-        aggregate_sum.shape,
-        float(np.min(aggregate_sum)),
-        float(np.max(aggregate_sum)),
+        global_mean.shape,
+        float(np.min(global_mean)),
+        float(np.max(global_mean)),
     )
 
     #------------------------------------------------------------------------------
     # // STEP 3: Broadcast aggregate sums and Federated global variance calculation
     #------------------------------------------------------------------------------
-
-    replies = query.send(
-        config={"stage": "compute_std"},
-        arrays={"GLOBAL_MEAN": aggregate_sum},
+    sqrs_sums = aggregate(
+        "pca::compute_std",
+        arrays={"GLOBAL_MEAN": global_mean},
+        clipping_range=rc.secagg_clipping_range_var,
     )
-
-    sum_of_sqrs = []
-    for reply in replies:
-            sum_of_sqr = reply.content["arrays"]["sum_of_sqrs"].numpy()  
-            sum_of_sqrs.append(sum_of_sqr)
-    data_print("sum of sqrs from clients:", sum_of_sqrs)
-
-    aggregate_results = aggregator.compute_std(sum_of_sqrs)
+    aggregate_results = aggregator.compute_std([sqrs_sums])
 
     #----------------------------------------------------------------------------
     # // STEP 4: Broadcast aggregate sum_of_sqrs to all clients for apply scaling
     #---------------------------------------------------------------------------- 
-    replies = query.send(
-        config={"stage": "apply_scaling"},
-        arrays={
-            "STDS": aggregate_results["STDS"],
-            "SELECT": aggregate_results["SELECT"],
-            "REMOVE": aggregate_results["REMOVE"],
-            "VARIANCES": aggregate_results["VARIANCES"],
-        },
+    replies = broadcast.send(
+        "pca::apply_scaling",
+        arrays=aggregate_results,
     )
 
     tabdata_scaled_shapes = []
@@ -197,34 +139,22 @@ def main(grid: Grid, context: Context) -> None:
     print("Server initializes a random global H matrix .....")
 
     np.random.seed(rc.random_seed)
-    H_global = np.random.randn(
-            n_features,
-            k        
-    ).astype(np.float64)
+    H_global = np.random.randn(n_features, k).astype(np.float64)
     
     print(type(H_global))
     print("Initial H:", H_global.shape)
   
     # // Iterative federated H updates 
-    for rnd in range(n_iter):
+    for rnd in range(rc.n_iter):
         print(f"\n========== Iteration {rnd+1} ==========")
-        
         # Send current global H to every client
-        replies = query.send(
-            config={"stage": "iter"},
+        h_sum = aggregate(
+            "pca::iter",
             arrays={"H_GLOBAL": H_global},
+            clipping_range=rc.secagg_clipping_range_power,
         )
-        log(INFO, "Received %s results: updated H matrices", len(replies))
-    
-        H_list = []
-        for reply in replies:
-            H_local = reply.content["arrays"]["H_LOCAL"].numpy()
-            print("Received H_LOCAL:", H_local.shape)
-            H_list.append(H_local)
-        print("H_list length:", len(H_list))
-
         # // Aggregate local H matrices received from all clients
-        stage, H_global = aggregator.aggregate_h(H_list) 
+        stage, H_global = aggregator.aggregate_h([h_sum])
         print("Next stage:", stage)
         print("Aggregated H:", H_global.shape)
 
@@ -233,24 +163,14 @@ def main(grid: Grid, context: Context) -> None:
     #------------------------------ 
     print(f"\n========== Iteration {rnd+1} ==========")
 
-    replies = query.send(
-        config={"stage": "reduced"},
-        arrays={"H_GLOBAL": H_global},
-    )
-    
     # // Receive reduce covariance matrices
-    reduced_list = []
-    for i, reply in enumerate(replies):
-        reduced = reply.content["arrays"]["REDUCED_COV"].numpy()
-
-        print(f"Client {i} reduced covariance:", reduced.shape)
-
-        reduced_list.append(reduced)
-
-        #print("Finished.")
-
+    cov_sum = aggregate(
+        "pca::reduced",
+        arrays={"H_GLOBAL": H_global},
+        clipping_range=rc.secagg_clipping_range_redcov,
+    )
     # // Add up the reduced covariance matrices element-wise and compute a SVD
-    u_global = aggregator.aggregate_randomized(reduced_list)
+    u_global = aggregator.aggregate_randomized([cov_sum])
 
     print("U global shape:", u_global.shape)
     #print(u_global[:5, :5])
@@ -258,19 +178,6 @@ def main(grid: Grid, context: Context) -> None:
     print("Finished SVD; Broadcasting u to clients...")
     
     # // Send u_global result to all clients and wait for all client responses 
-    current_vector = 0
-    replies = query.send(
-        config={"stage": "compute_final_h", "CURRENT_VECTOR": current_vector},
-        arrays={"U_GLOBAL": u_global},
-    )
-
-    local_eigenvector_norm_list = []
-    for reply in replies:
-        local_eigenvector_norm = reply.content["arrays"]["LOCAL_EIGENVECTOR_NORM"].numpy()
-        print("Received LOCAL_EIGENVECTOR_NORM:", local_eigenvector_norm.shape)
-        local_eigenvector_norm_list.append(local_eigenvector_norm)
-    print("local_eigenvector_norm_list length:", len(local_eigenvector_norm_list))
-    
     #-----------------------------------------
     # // STEP 7: Starts Gram-Schmidt Algorithm 
     #-----------------------------------------
@@ -279,56 +186,42 @@ def main(grid: Grid, context: Context) -> None:
     # // Perform aggregarte eigenvector norms
     #----------------------------------------  
     #current_vector = 0
-    orthonormalisation_done = False
-
-    global_eigenvector_norm, orthonormalisation_done = aggregator.aggregate_eigenvector_norms(local_eigenvector_norm_list)
+    current_vector = 0
+    norm_sum = aggregate(
+        "pca::compute_final_h",
+        arrays={"U_GLOBAL": u_global},
+        config={"CURRENT_VECTOR": current_vector},
+        clipping_range=rc.secagg_clipping_range_gram_schmidt,
+    )
+    global_eigenvector_norm, orthonormalisation_done = aggregator.aggregate_eigenvector_norms([norm_sum])
     
     while not orthonormalisation_done:
-        stage = "compute_local_conorm"
+        stage = "pca::compute_local_conorm"
         print("Processing vector:", current_vector)
         
-        replies = query.send(
-            config={"stage": stage, "CURRENT_VECTOR": current_vector},
-            arrays={"GLOBAL_EIGENVECTOR_NORM": global_eigenvector_norm},
-        )
-        
-        local_conorms_list = []
-        for reply in replies:
-            local_conorms = reply.content["arrays"]["LOCAL_CONORMS"].numpy()
-            print("Received LOCAL_CONORMS:", local_conorms.shape)
-            local_conorms_list.append(local_conorms)
-
-        print("local_conorms_list length:", len(local_conorms_list))
-
         #------------------------------------
         # // Perform aggregarte local_conorms 
         #------------------------------------
-        global_conorms = aggregator.aggregate_conorms(local_conorms_list)
+        conorm_sum = aggregate(
+            stage,
+            arrays={"GLOBAL_EIGENVECTOR_NORM": global_eigenvector_norm},
+            config={"CURRENT_VECTOR": current_vector},
+            clipping_range=rc.secagg_clipping_range_gram_schmidt,
+        )
+        global_conorms = aggregator.aggregate_conorms([conorm_sum])
         #current_vector = current_vector + 1
         
         # // Send global_conorms to all clients and wait for all client responses
-        replies = query.send(
-            config={"stage": "compute_local_norm", "CURRENT_VECTOR": current_vector},
+        norm_sum = aggregate(
+            "pca::compute_local_norm",
             arrays={"GLOBAL_CONORMS": global_conorms},
+            config={"CURRENT_VECTOR": current_vector},
+            clipping_range=rc.secagg_clipping_range_gram_schmidt,
         )
-
-        local_eigenvector_norm_list = []
-        for reply in replies:
-            local_eigenvector_norm = reply.content["arrays"]["LOCAL_ORTHOGONALISE"].numpy()
-            #local_eigenvector_norm = arrays["LOCAL_ORTHOGONALISE"].numpy()      
-            #orthonormalisation_done = arrays["ORTHONORMALISATION_DONE"].numpy()      
-
-            print("Received LOCAL_ORTHOGONALISE:", local_eigenvector_norm.shape)
-            #print(""Received ORTHONORMALISATION_DONE:", orthonormalisation_done)
-
-            local_eigenvector_norm_list.append(local_eigenvector_norm)
-        
-        print("local_eigenvector_norm_list length:", len(local_eigenvector_norm_list))
-        
         #---------------------------------
         # // Perform aggregate local norms
         #--------------------------------- 
-        global_eigenvector_norm, orthonormalisation_done = aggregator.aggregate_eigenvector_norms(local_eigenvector_norm_list)
+        global_eigenvector_norm, orthonormalisation_done = aggregator.aggregate_eigenvector_norms([norm_sum])
 
         current_vector += 1
 
@@ -341,27 +234,19 @@ def main(grid: Grid, context: Context) -> None:
             orthonormalisation_done = False
             print("More eigenvectors remain.")
 
-    stage = "normalise_g_upgate_h"
-            
-    replies = query.send(
-        config={"stage": stage},
+    stage = "pca::normalise_g_upgate_h"
+    h_sum = aggregate(
+        "pca::normalise_g_upgate_h",
         arrays={"GLOBAL_EIGENVECTOR_NORM": global_eigenvector_norm},
+        clipping_range=rc.secagg_clipping_range_power,
     )
-
-    H_list = []
-    for reply in replies:
-        h_local = reply.content["arrays"]["H_LOCAL"].numpy()
-        #print("Received LOCAL_ORTHOGONALISE:", local_eigenvector_norm.shape)
-        H_list.append(h_local)
-    print("h_local_list length:", len(H_list))
-            
     #------------------------------------------------
     # // STEP 8: Perform aggregate local h and finish
     #------------------------------------------------
-    global_H_matrix = aggregator.aggregate_h2(H_list)
+    global_H_matrix = aggregator.aggregate_h2([h_sum])
             
-    replies = query.send(
-        config={"stage": "get_h_and_compute_projections"},
+    replies = broadcast.send(
+        "pca::get_h_and_compute_projections",
         arrays={"H_GLOBAL": global_H_matrix},
     )
 
@@ -378,8 +263,8 @@ def main(grid: Grid, context: Context) -> None:
     #-------------------------------------
     final = aggregator.redistribute_projections(projections_list)
             
-    replies = query.send(
-        config={"stage": "share_projections"},
+    replies = broadcast.send(
+        "pca::share_projections",
         arrays={"PROJECTIONS": final["PROJECTIONS"]},
     )
     
@@ -395,12 +280,12 @@ def main(grid: Grid, context: Context) -> None:
             if reply.content["metrics"].get("FINISHED") == 1.0:
                 finished_clients +=1
     
-    if finished_clients == expected_clients:
+    if finished_clients == rc.expected_clients:
        stage = "terminal"
        print("COMPLETED")
     else:
         print(
-            f"ERROR: {finished_clients}/{expected_clients} "
+            f"ERROR: {finished_clients}/{rc.expected_clients} "
             "clients reported FINISHED"
     )
 

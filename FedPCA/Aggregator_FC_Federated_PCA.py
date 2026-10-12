@@ -116,11 +116,10 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
             #hv = self.tabdata.scaled.shape[0]
             hv = len(self.std)
 
-        #remove = np.where(self.std.flatten()==0)
         remove = np.where(self.std.flatten()==0)[0]
-        # std in fact contains the standard deviation
-        #select = np.argsort(self.std.flattein())[0:hv]
-        select = np.argsort(self.std.flatten())[::-1][:hv]
+        # Round to 4 decimals to eliminate SecAgg quantization jitter, break ties by feature index
+        stds_rounded = np.round(self.std.flatten(), decimals=4)
+        select = np.lexsort((np.arange(len(stds_rounded)), -stds_rounded))[:hv]
 
         #REM = self.tabdata.rows[remove]
         #SEL = self.tabdata.rows[select]

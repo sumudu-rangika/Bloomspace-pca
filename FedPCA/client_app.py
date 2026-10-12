@@ -4,7 +4,7 @@ import os
 import warnings
 import numpy as np
 import hashlib
-from typing import Optional
+from typing import Any, Optional
 from flwr.app import Context, Message, MetricRecord, RecordDict, ArrayRecord, ConfigRecord
 from flwr.clientapp import ClientApp
 from .task import load_dataset
@@ -13,27 +13,36 @@ from .FC_Federated_PCA import FCFederatedPCA
 from .TabData import TabData
 from flwr.common import Array
 from .SVD import SVD
+from . import secagg
+from .utils import decode_complex_config, encode_complex_config
 
 # Flower ClientApp
 app = ClientApp()
 
 pca : Optional[FCFederatedPCA] = None
+PARTITION_ID : Optional[int] = None
 
-def init_pca(partition_id: int, k: int, n_iter: int):
+def init_pca(
+    partition_id: int,
+    k: int,
+    n_iter: int,
+    data_dir: str,
+    output_dir: str,
+):
     global pca
     pca = FCFederatedPCA()
 
     # Configure client-specific output directory once
-    pca.setup_client_output(partition_id)
+    pca.setup_client_output(partition_id, base_output_dir=output_dir)
 
     print(
         f"Client {partition_id} output directory: "
         f"{pca.output_dir}"
     )
 
-    print(f"Loading dataset for client {partition_id}")
+    print(f"Loading dataset for client {partition_id} from {data_dir}")
 
-    pca.df, pca.tabdata = load_dataset(partition_id)
+    pca.df, pca.tabdata = load_dataset(partition_id, data_dir=data_dir)
     print("dataset loaded")
     print(f"df shape: {pca.df.shape}")
     print(f"TabData shape: {pca.tabdata.data.shape}")
@@ -63,50 +72,70 @@ def init_pca(partition_id: int, k: int, n_iter: int):
 
 
 
-def config_reply(reply_to: Message, stage: str):
-    """Factory returning a reply callable with stage and partition_id automatically included."""
+
+def config_reply(msg: Message, context: Context):
+    """Factory returning a reply callable with _stage, _partition_id, and automatic SecAgg masking."""
+    incoming_cfg = decode_complex_config(msg.content.get("config", {}))
+    stage = incoming_cfg.get("_stage")
+
     def reply(
         arrays: Optional[dict] = None,
         metadata: Optional[dict] = None,
         metrics: Optional[dict] = None,
         config: Optional[dict] = None,
+        mask: bool = True,
     ) -> Message:
-        records = RecordDict()
-        records["config"] = ConfigRecord({
-            "stage": stage,
-            "partition_id": int(pca.client_id),
-            **(config or {}),
-        })
+        cfg: dict[str, Any] = {"_stage": stage, **(config or {})}
+        if PARTITION_ID is not None:
+            cfg["_partition_id"] = PARTITION_ID
+
+        records = RecordDict({"config": ConfigRecord(encode_complex_config(cfg))})
 
         if arrays:
+            if mask:
+                arrays = secagg.mask_arrays(arrays, context, incoming_cfg)
+
             records["arrays"] = ArrayRecord({
                 k: v if isinstance(v, Array) else Array(np.asarray(v))
                 for k, v in arrays.items()
             })
+            
         if metadata:
             records["metadata"] = ConfigRecord(metadata)
         if metrics:
             records["metrics"] = MetricRecord(metrics)
 
-        return Message(content=records, reply_to=reply_to)
+        return Message(content=records, reply_to=msg)
 
     return reply
 
 
-@app.query()
+@app.query("secagg")
+def secagg_handler(msg: Message, context: Context) -> Message:
+    """Ephemeral SecAgg key setup."""
+    pk1 = secagg.client_setup(context.state)
+    return config_reply(msg, context)(config={"pk1": pk1})
+
+
+@app.query("pca")
 def query(msg: Message, context: Context):
     """ Client receives the initial message from the Server App; Starting the Client App """
 
-    config = msg.content["config"]
-    stage = str(config["stage"])
-    reply = config_reply(msg, stage)
+    global PARTITION_ID
+    if PARTITION_ID is None:
+        PARTITION_ID = int(context.node_config["partition-id"])
+
+    config = decode_complex_config(msg.content.get("config", {}))
+    stage = config.get("_stage")
+    reply = config_reply(msg, context)
 
     #-------------------------------------------------------
     # // Preprocessing - read input files & collect metadata 
     #-------------------------------------------------------
     if stage == "check_row_names":
-        partition_id = int(context.node_config["partition-id"])
-        init_pca(partition_id, int(config["k"]), int(config["n_iter"]))
+        data_dir = str(context.run_config["data-dir"])
+        output_dir = str(context.run_config["output-dir"])
+        init_pca(PARTITION_ID, int(config["k"]), int(config["n_iter"]), data_dir=data_dir, output_dir=output_dir)
 
         result = pca.read_input_files(pca.tabdata)
         arrays = {
@@ -118,8 +147,8 @@ def query(msg: Message, context: Context):
             "n_features": int(pca.df.shape[0]),
         }
 
-        print(f"Client {partition_id}: {pca.df.shape[0]} features, {metadata['feature_hash']=}")
-        return reply(arrays=arrays, metadata=metadata)
+        print(f"Client {PARTITION_ID}: {pca.df.shape[0]} features, {metadata['feature_hash']=}")
+        return reply(arrays=arrays, metadata=metadata, mask=False)
 
     #----------------------------------------------------------------
     # // Preprocessing - compute mean for each feature across samples 
@@ -161,7 +190,7 @@ def query(msg: Message, context: Context):
         result = pca.apply_scaling(incoming_data, highly_variable=True)
         print("Scaled data shape:", pca.tabdata.scaled.shape)
 
-        return reply(arrays={"tabdata_scaled_shape": result})
+        return reply(arrays={"tabdata_scaled_shape": result}, mask=False)
 
     #--------------------------
     # // Start power iterations
@@ -210,22 +239,20 @@ def query(msg: Message, context: Context):
     elif stage == "compute_local_conorm":
         global_eigenvector_norm = msg.content["arrays"]["GLOBAL_EIGENVECTOR_NORM"].numpy()
         #orthonormalisation_done = (msg.content["config"]["ORTHONORMALISATION_DONE"])
-        current_vector = (msg.content["config"]["CURRENT_VECTOR"])
+        current_vector = msg.content["config"]["CURRENT_VECTOR"]
         print("STEP 8: received GLOBAL_EIGENVECTOR_NORM")
 
         local_conorms = pca.calculate_local_vector_conorms(global_eigenvector_norm, current_vector)
         print("STEP 9: compute local_conorms finished")
 
-        return reply(
-            arrays={"LOCAL_CONORMS": local_conorms["LOCAL_CONORMS"]}
-        )
+        return reply(arrays={"LOCAL_CONORMS": local_conorms["LOCAL_CONORMS"]})
     
     #----------------------
     # // compute local norm
     #----------------------
     elif stage == "compute_local_norm":
         global_conorms = msg.content["arrays"]["GLOBAL_CONORMS"].numpy()
-        current_vector = (msg.content["config"]["CURRENT_VECTOR"])
+        current_vector = msg.content["config"]["CURRENT_VECTOR"]
         print("STEP 10: received GLOBAL_CONORMS")
         
         pca.orthogonalise_current(global_conorms, current_vector)
@@ -240,7 +267,7 @@ def query(msg: Message, context: Context):
         #}        
 
         #print("STEP 9: compute  finished")
-    
+
         return reply(
             arrays={"LOCAL_ORTHOGONALISE": local_eigenvector_norm["LOCAL_EIGENVECTOR_NORM"]}
         )
@@ -263,7 +290,7 @@ def query(msg: Message, context: Context):
         pca.save_h(global_H_matrix)
         projections = pca.compute_projections()
 
-        return reply(arrays={"PROJECTIONS": projections})
+        return reply(arrays={"PROJECTIONS": projections}, mask=False)
 
     #---------------------
     # // share projections 

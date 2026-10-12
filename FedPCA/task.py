@@ -1,10 +1,6 @@
-# task.py
-
 from pathlib import Path
 import pandas as pd
 from .TabData import TabData
-
-DATA = Path("./data")
 
 DATASETS = [
 #    Path("/PROJECTS/GOE/TGP_HGDP/testData_1transposed.tsv.gz"),
@@ -12,13 +8,14 @@ DATASETS = [
 #    Path("/PROJECTS/GOE/TGP_HGDP/testData_3transposed.tsv.gz"),
 #    Path("/PROJECTS/GOE/TGP_HGDP/testData_4transposed.tsv.gz"),
 
-    DATA / "testData_1transposed.tsv.gz",
-    DATA / "testData_2transposed.tsv.gz",
-    DATA / "testData_3transposed.tsv.gz",
-    DATA / "testData_4transposed.tsv.gz",
+    "testData_1transposed.tsv.gz",
+    "testData_2transposed.tsv.gz",
+    "testData_3transposed.tsv.gz",
+    "testData_4transposed.tsv.gz",
 ]
 
-def load_dataset(partition_id: int):
+
+def load_dataset(partition_id: int, data_dir: str | Path):
     print("partition_id =", partition_id)
     print("number of datasets =", len(DATASETS))
     if partition_id < 0 or partition_id >= len(DATASETS):
@@ -28,7 +25,7 @@ def load_dataset(partition_id: int):
                 #f"partition_id {partition_id} exceeds available datasets {len(DATASETS)}"
         )
 
-    dataset_path = DATASETS[partition_id]
+    dataset_path = Path(data_dir) / DATASETS[partition_id]
 
     print(
         f"Loading dataset for partition {partition_id}: "
