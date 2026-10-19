@@ -33,7 +33,7 @@ class RunConfig(pydantic.BaseModel):
     num_components: int
     n_iter: int = pydantic.Field(gt=0)
     random_seed: int
-
+    log_transform: bool = True
     # centering_tolerance: float
     # h_orthonormality_tolerance: float
 
@@ -75,7 +75,15 @@ def main(grid: Grid, context: Context) -> None:
     # // STEP 1: Feature validation (every site must share the same features)
     #------------------------------------------------------------------------
     # Send an initialisation message to every client requesting information about the features for validation across all clients
-    replies = broadcast.send("pca::check_row_names", config={"k": k, "n_iter": rc.n_iter})
+    replies = broadcast.send(
+        "pca::check_row_names",
+        config={
+            "k": k,
+            "n_iter": rc.n_iter,
+            "log_transform": rc.log_transform,
+            "random_seed": rc.random_seed,
+        },
+    )
 
     n_features = validate_feature_alignment(replies, rc.expected_clients)
     total_samples = 0
