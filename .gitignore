@@ -1,11 +1,14 @@
 
 # Inputs
-/data
+/data/*
+!data/sample_populations.tsv
 /datasets/test_data
 /datasets/WP6
 
-# Outputs
-FedPCA/output_dir
+# Outputs and local artifacts
+FedPCA/output_dir*
+/bin/
+/plots/
 
 ### Python ###
 # Byte-compiled / optimized / DLL files
