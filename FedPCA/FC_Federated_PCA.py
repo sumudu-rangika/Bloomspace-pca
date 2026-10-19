@@ -366,14 +366,20 @@ class FCFederatedPCA:
 
     def calculate_local_vector_conorms(self, global_eigenvector_norm, current_vector):
         vector_conorms = []
-        # append the lastly calculated norm to the list of global norms
-        self.all_global_eigenvector_norms.append(global_eigenvector_norm)
+        if current_vector == 0:
+            self.all_global_eigenvector_norms = [global_eigenvector_norm]
+        else:
+            if len(self.all_global_eigenvector_norms) == current_vector:
+                self.all_global_eigenvector_norms.append(global_eigenvector_norm)
+            else:
+                self.all_global_eigenvector_norms[current_vector - 1] = global_eigenvector_norm
          
         for cvi in range(current_vector):
-            vector_conorms.append(np.dot(self.pca.G[:, cvi], self.pca.G[:, current_vector]) / self.all_global_eigenvector_norms[cvi])
+            denom = self.all_global_eigenvector_norms[cvi] ** 2
+            if denom == 0:
+                denom = 1e-12
+            vector_conorms.append(np.dot(self.pca.G[:, cvi], self.pca.G[:, current_vector]) / denom)
         self.local_vector_conorms = vector_conorms
-        #if self.current_vector == self.k:
-        #    self.orthonormalisation_done = True
         local_conorms = [float(a) for a in self.local_vector_conorms]
         self.out = {"LOCAL_CONORMS": local_conorms}
         return self.out
