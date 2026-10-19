@@ -7,8 +7,10 @@ name = "test-FedPCA4"
 version = "0.1.0"
 dependencies = [
     "flwr[simulation]>=1.29",
+    "matplotlib>=3.11.2",
     "numpy",
     "pandas",
+    "scikit-learn>=1.9.1",
     "scipy>=1.18.1",
 ]
 
@@ -34,7 +36,6 @@ n-iter = 5
 random-seed = 42
 log-transform = false
 
-
 secagg-mode = "basic" # "basic" or "off"
 
 secagg-clipping-range-mean = 500.0
@@ -42,6 +43,11 @@ secagg-clipping-range-var = 500.0
 secagg-clipping-range-power = 100000.0
 secagg-clipping-range-redcov = 1000000.0
 secagg-clipping-range-gram-schmidt = 1000000.0
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
 
 #[tool.flwr.federations.local-simulation]
 #options.num-supernodes = 4
