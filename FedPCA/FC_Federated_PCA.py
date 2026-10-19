@@ -17,11 +17,12 @@ from scipy.sparse import linalg as lsa
 from .utils import get_svds_seed, data_print
 
 class FCFederatedPCA:
-    def __init__(self, k=None, n_iter=None):
+    def __init__(self, k=None, n_iter=None, log_transform=True):
         self.step = 0
         self.tabdata = None
         self.df = None
         self.pca = None
+        self.log_transform = log_transform
         self.config_available = False
         self.out = None
         self.send_data = False
@@ -123,10 +124,9 @@ class FCFederatedPCA:
         #self.tabdata = TabData.from_file(self.input_file, header=self.has_colnames,
         #                                 index=self.has_rownames, sep=self.sep)
 
-        #if self.log_transform:
-        #    print('Log Transform performed')
-        #    self.tabdata.scaled = np.log2(self.tabdata.scaled+1)
-        self.tabdata.scaled = np.log2(self.tabdata.scaled+1)
+        if self.log_transform:
+            print("Log Transform performed")
+            self.tabdata.scaled = np.log2(self.tabdata.scaled + 1)
        
         nans = np.sum(np.isnan(self.tabdata.scaled), axis=1)
         infs = np.sum(np.isinf(self.tabdata.scaled), axis=1)

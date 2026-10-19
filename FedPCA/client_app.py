@@ -28,9 +28,10 @@ def init_pca(
     n_iter: int,
     data_dir: str,
     output_dir: str,
+    log_transform: bool = True,
 ):
     global pca
-    pca = FCFederatedPCA()
+    pca = FCFederatedPCA(k=k, n_iter=n_iter, log_transform=log_transform)
 
     # Configure client-specific output directory once
     pca.setup_client_output(partition_id, base_output_dir=output_dir)
@@ -135,7 +136,18 @@ def query(msg: Message, context: Context):
     if stage == "check_row_names":
         data_dir = str(context.run_config["data-dir"])
         output_dir = str(context.run_config["output-dir"])
-        init_pca(PARTITION_ID, int(config["k"]), int(config["n_iter"]), data_dir=data_dir, output_dir=output_dir)
+        log_transform_flag = bool(config.get("log_transform", True))
+        random_seed = int(config.get("random_seed", 42))
+        os.environ["SVDS_RANDOM_STATE"] = str(random_seed)
+        np.random.seed(random_seed)
+        init_pca(
+            PARTITION_ID,
+            int(config["k"]),
+            int(config["n_iter"]),
+            data_dir=data_dir,
+            output_dir=output_dir,
+            log_transform=log_transform_flag,
+        )
 
         result = pca.read_input_files(pca.tabdata)
         arrays = {
