@@ -2,6 +2,14 @@
 # Inputs
 /data/*
 !data/sample_populations.tsv
+!data/testData_*transposed.tsv.gz
+!data/client_*/
+data/client_*/*
+!data/client_*/config.yaml
+!data/plink_run/
+data/plink_run/*
+!data/plink_run/plink_pca.eigenvec
+!data/plink_run/plink_pca.eigenval
 /datasets/test_data
 /datasets/WP6
 
