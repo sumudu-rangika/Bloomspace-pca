@@ -9,13 +9,25 @@ from scripts.compare_and_plot_pcs import (
 )
 
 
-def test_flower_eigenvectors_loading():
-    """Verify loading and concatenation of Flower sample right eigenvectors."""
+FIXTURES_DIR = Path(__file__).parent / "fixtures"
+LINEAR_DIR = FIXTURES_DIR / "linear" if (FIXTURES_DIR / "linear").exists() else Path("FedPCA/output_dir_linear")
+LOG_DIR = FIXTURES_DIR / "log" if (FIXTURES_DIR / "log").exists() else Path("FedPCA/output_dir_log")
+
+
+def _get_flower_eigenvector_paths():
     c0 = Path("FedPCA/output_dir/client_0/right_eigenvector.csv")
     c1 = Path("FedPCA/output_dir/client_1/right_eigenvector.csv")
+    if c0.exists() and c1.exists():
+        return c0, c1
+    return LINEAR_DIR / "client_0/right_eigenvector.csv", LINEAR_DIR / "client_1/right_eigenvector.csv"
 
-    assert c0.exists(), "Client 0 eigenvectors missing"
-    assert c1.exists(), "Client 1 eigenvectors missing"
+
+def test_flower_eigenvectors_loading():
+    """Verify loading and concatenation of Flower sample right eigenvectors."""
+    c0, c1 = _get_flower_eigenvector_paths()
+
+    assert c0.exists(), f"Client 0 eigenvectors missing at {c0}"
+    assert c1.exists(), f"Client 1 eigenvectors missing at {c1}"
 
     df = load_flower_eigenvectors(c0, c1)
     assert len(df) == 276, f"Expected 276 samples, got {len(df)}"
@@ -36,8 +48,7 @@ def test_plink_eigenvectors_loading():
 
 def test_pca_concordance(tmp_path):
     """Verify high R^2 concordance on leading principal components (PC1, PC2, PC3)."""
-    c0 = Path("FedPCA/output_dir/client_0/right_eigenvector.csv")
-    c1 = Path("FedPCA/output_dir/client_1/right_eigenvector.csv")
+    c0, c1 = _get_flower_eigenvector_paths()
     plink_file = Path("data/plink_run/plink_pca.eigenvec")
 
     flower_df = load_flower_eigenvectors(c0, c1)
@@ -71,8 +82,8 @@ def test_subspace_angles_and_biplots(tmp_path):
     )
 
     plink_df = load_plink_dataset(Path("data/plink_run/plink_pca.eigenvec"))
-    lin_df = load_flower_dataset(Path("FedPCA/output_dir_linear"))
-    log_df = load_flower_dataset(Path("FedPCA/output_dir_log"))
+    lin_df = load_flower_dataset(LINEAR_DIR)
+    log_df = load_flower_dataset(LOG_DIR)
 
     common = plink_df.index.intersection(lin_df.index).intersection(log_df.index)
     assert len(common) == 276
