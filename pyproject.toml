@@ -37,6 +37,8 @@ random-seed = 42
 # Sample-level PC scores remain at each client unless explicitly shared.
 share-pc-scores = false
 pc-score-tolerance = 1e-10
+# Allows the small fixed-point rounding error in securely aggregated G.T @ G.
+g-orthonormality-tolerance = 1e-8
 # Relative residual of the randomized approximation: ||A G - H Sigma||.
 svd-residual-tolerance = 1e-3
 

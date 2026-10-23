@@ -35,6 +35,10 @@ class RunConfig(pydantic.BaseModel):
     random_seed: int
     share_pc_scores: bool = False
     pc_score_tolerance: float = pydantic.Field(default=1e-10, gt=0.0)
+    g_orthonormality_tolerance: float = pydantic.Field(
+        default=1e-8,
+        gt=0.0,
+    )
     svd_residual_tolerance: float = pydantic.Field(default=1e-3, gt=0.0)
 
     # centering_tolerance: float
@@ -311,15 +315,11 @@ def main(grid: Grid, context: Context) -> None:
         "Global G orthonormality error: "
         f"{g_orthonormality_error:.6e}"
     )
-    if not np.allclose(
-        global_g_gram,
-        expected_identity,
-        rtol=1e-10,
-        atol=1e-10,
-    ):
+    if g_orthonormality_error > rc.g_orthonormality_tolerance:
         raise RuntimeError(
             "Distributed Gram-Schmidt failed: "
-            f"||sum_s(G_s.T @ G_s) - I||={g_orthonormality_error:.6e}"
+            f"||sum_s(G_s.T @ G_s) - I||={g_orthonormality_error:.6e}, "
+            f"tolerance={rc.g_orthonormality_tolerance:.6e}"
         )
 
     #------------------------------------------------
@@ -375,15 +375,11 @@ def main(grid: Grid, context: Context) -> None:
         "Refined global G orthonormality error: "
         f"{refined_g_error:.6e}"
     )
-    if not np.allclose(
-        refined_g_gram,
-        expected_identity,
-        rtol=1e-10,
-        atol=1e-10,
-    ):
+    if refined_g_error > rc.g_orthonormality_tolerance:
         raise RuntimeError(
             "Rayleigh-Ritz G normalization failed: "
-            f"||sum_s(G_s.T @ G_s) - I||={refined_g_error:.6e}"
+            f"||sum_s(G_s.T @ G_s) - I||={refined_g_error:.6e}, "
+            f"tolerance={rc.g_orthonormality_tolerance:.6e}"
         )
 
     reconstructed_h = np.asarray(
