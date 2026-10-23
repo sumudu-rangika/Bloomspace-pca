@@ -33,6 +33,8 @@ class RunConfig(pydantic.BaseModel):
     num_components: int
     n_iter: int = pydantic.Field(gt=0)
     random_seed: int
+    share_pc_scores: bool = False
+    pc_score_tolerance: float = pydantic.Field(default=1e-6, gt=0.0)
 
     # centering_tolerance: float
     # h_orthonormality_tolerance: float
@@ -128,6 +130,16 @@ def main(grid: Grid, context: Context) -> None:
         clipping_range=rc.secagg_clipping_range_var,
     )
     aggregate_results = aggregator.compute_std(sqrs_sums)
+    total_sum_squares = float(
+        np.asarray(
+            aggregate_results.pop("TOTAL_SUM_SQUARES"),
+            dtype=np.float64,
+        ).reshape(-1)[0]
+    )
+    if not np.isfinite(total_sum_squares) or total_sum_squares <= 0.0:
+        raise RuntimeError(
+            f"Invalid global total sum of squares: {total_sum_squares}"
+        )
 
     #----------------------------------------------------------------------------
     # // STEP 4: Broadcast aggregate sum_of_sqrs to all clients for apply scaling
@@ -316,32 +328,68 @@ def main(grid: Grid, context: Context) -> None:
             
     replies = broadcast.send(
         "pca::get_h_and_compute_projections",
-        arrays={"H_GLOBAL": global_H_matrix},
+        arrays={
+            "H_GLOBAL": global_H_matrix,
+            "TOTAL_SUM_SQUARES": np.asarray(
+                [total_sum_squares],
+                dtype=np.float64,
+            ),
+        },
+        config={
+            "TOTAL_SAMPLES": int(total_samples),
+            "SHARE_PC_SCORES": rc.share_pc_scores,
+        },
     )
 
-    projections_list = []
+    score_errors = []
     for reply in replies:
-        projections = reply.content["arrays"]["PROJECTIONS"].numpy()
-        #print("Received LOCAL_ORTHOGONALISE:", local_eigenvector_norm.shape)
-        projections_list.append(projections)
-        print("projections_list length:", len(projections_list))
-    data_print(projections_list)
-     
-    #-------------------------------------
-    # // STEP 9: Perform share projections
-    #-------------------------------------
-    final = aggregator.redistribute_projections(projections_list)
-            
-    replies = broadcast.send(
-        "pca::share_projections",
-        arrays={"PROJECTIONS": final["PROJECTIONS"]},
+        if "metrics" not in reply.content:
+            raise RuntimeError("Client did not return PC-score validation metrics")
+        score_errors.append(
+            float(reply.content["metrics"]["PC_SCORE_RELATIVE_ERROR"])
+        )
+
+    maximum_score_error = max(score_errors)
+    print(
+        "Maximum local PC-score consistency error: "
+        f"{maximum_score_error:.6e}"
     )
-    
-    print("NUMBER OF REPLIES:", len(replies))
-    for i, reply in enumerate(replies):
-        print(f"REPLY {i}:")
-        data_print(reply)
-        data_print("CONTENT:", reply.content)
+    if maximum_score_error > rc.pc_score_tolerance:
+        raise RuntimeError(
+            "Final singular triplets are not sufficiently converged: "
+            f"maximum local score error={maximum_score_error:.6e}, "
+            f"tolerance={rc.pc_score_tolerance:.6e}"
+        )
+
+    if rc.share_pc_scores:
+        score_list = []
+        pooled_sample_ids: list[str] = []
+        for reply in replies:
+            score_list.append(
+                reply.content["arrays"]["PC_SCORES"].numpy()
+            )
+            pooled_sample_ids.extend(
+                str(sample_id)
+                for sample_id in reply.content["config"]["SAMPLE_IDS"]
+            )
+
+        if len(set(pooled_sample_ids)) != len(pooled_sample_ids):
+            raise RuntimeError(
+                "Sample IDs must be unique when pooling PC scores"
+            )
+
+        final = aggregator.pool_pc_scores(score_list)
+        print(
+            "Explicitly sharing pooled PC scores: "
+            f"shape={final['PC_SCORES'].shape}"
+        )
+        replies = broadcast.send(
+            "pca::share_pc_scores",
+            arrays={"PC_SCORES": final["PC_SCORES"]},
+            config={"SAMPLE_IDS": pooled_sample_ids},
+        )
+    else:
+        print("Local PC scores remain at their originating clients")
     
     finished_clients = 0
     for reply in replies:
@@ -350,11 +398,11 @@ def main(grid: Grid, context: Context) -> None:
                 finished_clients +=1
     
     if finished_clients == rc.expected_clients:
-       stage = "terminal"
-       print("COMPLETED")
+        stage = "terminal"
+        print("COMPLETED")
     else:
-        print(
-            f"ERROR: {finished_clients}/{rc.expected_clients} "
+        raise RuntimeError(
+            f"Only {finished_clients}/{rc.expected_clients} "
             "clients reported FINISHED"
     )
 

@@ -21,6 +21,13 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         self.total_samples = None
         self.orthonormalisation_done = False
         self.perc_highly_var = None
+
+    @staticmethod
+    def _canonical_qr(matrix):
+        """Return Q with non-negative diagonal entries in R."""
+        q_matrix, r_matrix = la.qr(matrix, mode="economic")
+        signs = np.where(np.diag(r_matrix) < 0.0, -1.0, 1.0)
+        return q_matrix * signs
    
     def unify_row_names(self, incoming):
         '''
@@ -144,6 +151,13 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
             raise ValueError("No variable features remain after preprocessing")
 
         self.std = std
+        # After global mean imputation and sample-standard-deviation scaling,
+        # each retained feature contributes (n_valid - 1) to ||A||_F^2.
+        # This gives the exact denominator for PCA explained-variance ratios
+        # without sharing any client-level scores.
+        total_sum_squares = float(
+            np.sum(valid_counts[select] - 1, dtype=np.float64)
+        )
         print(
             f"Preprocessing retained {select.size}/{std.size} features "
             f"and removed {remove.size}"
@@ -160,6 +174,10 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
             "SELECT": select,
             "REMOVE": remove,
             "VARIANCES": variances,
+            "TOTAL_SUM_SQUARES": np.asarray(
+                [total_sum_squares],
+                dtype=np.float64,
+            ),
         }
         return self.out
 
@@ -206,7 +224,7 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
             global_HI_matrix += m
             #global_HI_matrix += m[COParams.H_LOCAL.n]
         print('H matrices added up')
-        global_HI_matrix, R = la.qr(global_HI_matrix, mode='economic')
+        global_HI_matrix = self._canonical_qr(global_HI_matrix)
 
         print("///////////////////////", self.iteration_counter)
         # The previous H matrix is stored in the global variable
@@ -234,7 +252,7 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
             global_H_matrix += m
             #global_HI_matrix += m[COParams.H_LOCAL.n]
         print('H matrices added up')
-        global_H_matrix, R = la.qr(global_H_matrix, mode='economic')
+        global_H_matrix = self._canonical_qr(global_H_matrix)
 
         return global_H_matrix
 
@@ -317,11 +335,22 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         self.send_data = self.use_smpc
         return True
 
-    def redistribute_projections(self, projections_list):
-        #myproj = []
-        #for n in projections_list:
-        #    myproj.append(n)
-        #myproj = np.concatenate(myproj, axis=0)
-        myproj = np.concatenate(projections_list, axis=1)
-        self.out = {"PROJECTIONS":myproj}
+    def pool_pc_scores(self, score_list):
+        """Stack optional sample-level PC scores in client order."""
+        if not score_list:
+            raise ValueError("No local PC-score matrices were received")
+
+        arrays = [
+            np.asarray(scores, dtype=np.float64)
+            for scores in score_list
+        ]
+        n_components = arrays[0].shape[1]
+        if any(
+            scores.ndim != 2 or scores.shape[1] != n_components
+            for scores in arrays
+        ):
+            raise ValueError("Clients returned inconsistent PC-score shapes")
+
+        pooled = np.concatenate(arrays, axis=0)
+        self.out = {"PC_SCORES": pooled}
         return self.out
