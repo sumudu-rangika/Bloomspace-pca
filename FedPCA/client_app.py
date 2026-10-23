@@ -29,10 +29,15 @@ def init_pca(
     partition_id: int,
     k: int,
     n_iter: int,
+    random_seed: int,
     data_dir: str,
     output_dir: str,
 ) -> FCFederatedPCA:
-    pca = FCFederatedPCA()
+    pca = FCFederatedPCA(
+        k=k,
+        n_iter=n_iter,
+        random_seed=random_seed,
+    )
 
     # Configure client-specific output directory once
     pca.setup_client_output(partition_id, base_output_dir=output_dir)
@@ -218,6 +223,7 @@ def query(msg: Message, context: Context):
             partition_id,
             int(config["k"]),
             int(config["n_iter"]),
+            int(config["random_seed"]),
             data_dir=data_dir,
             output_dir=output_dir,
         )

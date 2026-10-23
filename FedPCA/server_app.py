@@ -76,13 +76,24 @@ def main(grid: Grid, context: Context) -> None:
     aggregate = SecureSum(broadcast, mode=rc.secagg_mode)
     print(f"[server] secure aggregation: mode={rc.secagg_mode!r}")
 
-    aggregator = AggregatorFCFederatedPCA(k=k, n_iter=rc.n_iter)
+    aggregator = AggregatorFCFederatedPCA(
+        k=k,
+        n_iter=rc.n_iter,
+        random_seed=rc.random_seed,
+    )
 
     #------------------------------------------------------------------------
     # // STEP 1: Feature validation (every site must share the same features)
     #------------------------------------------------------------------------
     # Send an initialisation message to every client requesting information about the features for validation across all clients
-    replies = broadcast.send("pca::check_row_names", config={"k": k, "n_iter": rc.n_iter})
+    replies = broadcast.send(
+        "pca::check_row_names",
+        config={
+            "k": k,
+            "n_iter": rc.n_iter,
+            "random_seed": rc.random_seed,
+        },
+    )
 
     n_features = validate_feature_alignment(replies, rc.expected_clients)
     total_samples = 0
@@ -189,8 +200,8 @@ def main(grid: Grid, context: Context) -> None:
     #------------------------------------------------------------------------------
     print("Server initializes a random global H matrix .....")
 
-    np.random.seed(rc.random_seed)
-    H_global = np.random.randn(n_features, k).astype(np.float64)
+    rng = np.random.default_rng(rc.random_seed)
+    H_global = rng.standard_normal((n_features, k))
     
     print(type(H_global))
     print("Initial H:", H_global.shape)

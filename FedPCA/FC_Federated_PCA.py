@@ -12,10 +12,10 @@ import time
 import scipy.linalg as la
 import shutil
 from scipy.sparse import linalg as lsa
-from .utils import get_svds_seed, data_print
+from .utils import data_print
 
 class FCFederatedPCA:
-    def __init__(self, k=None, n_iter=None):
+    def __init__(self, k=None, n_iter=None, random_seed=None):
         self.step = 0
         self.tabdata = None
         self.df = None
@@ -38,6 +38,9 @@ class FCFederatedPCA:
         self.start_time = time.monotonic()
         self.n_iter = n_iter
         self.k = k
+        self.random_seed = (
+            None if random_seed is None else int(random_seed)
+        )
 
         self.means = None
         self.std = None
@@ -616,7 +619,11 @@ class FCFederatedPCA:
     def init_reduced(self):
         H_stack = np.concatenate(self.pca.H_list, axis=1)
         tempo_k = (H_stack.shape[1] - 1)
-        H, S, G = lsa.svds(H_stack, k=tempo_k, rng=get_svds_seed())
+        H, S, G = lsa.svds(
+            H_stack,
+            k=tempo_k,
+            rng=self.random_seed,
+        )
         H = np.flip(H, axis=1).T
         self.pca.reduced = np.dot(H, self.tabdata.scaled)
         self.pca.reduced_covariance = np.dot(self.pca.reduced, self.pca.reduced.T)

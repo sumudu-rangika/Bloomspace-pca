@@ -1,5 +1,5 @@
 from .FC_Federated_PCA import FCFederatedPCA
-from .utils import get_svds_seed, data_print
+from .utils import data_print
 import  numpy as np
 from .Steps import Step
 import scipy as sc
@@ -11,10 +11,15 @@ from . import shared_functions as sh
 #from .COParams import COParams
 
 class AggregatorFCFederatedPCA(FCFederatedPCA):
-    def __init__(self, k, n_iter):
+    def __init__(self, k, n_iter, random_seed=None):
         self.dummy = None
         self.coordinator = True
-        FCFederatedPCA.__init__(self)
+        FCFederatedPCA.__init__(
+            self,
+            k=k,
+            n_iter=n_iter,
+            random_seed=random_seed,
+        )
         
         self.n_iter = n_iter
         self.k = k
@@ -318,7 +323,11 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         if self.k >= min(global_cov.shape):
             print('resetting k')
             self.k = min(global_cov.shape) - 1
-        u, s, v = lsa.svds(global_cov, k=self.k, rng=get_svds_seed())
+        u, s, v = lsa.svds(
+            global_cov,
+            k=self.k,
+            rng=self.random_seed,
+        )
         u = np.flip(u, axis=1)
         #self.out = {COParams.U.n: u}
         return u
