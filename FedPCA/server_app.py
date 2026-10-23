@@ -34,7 +34,8 @@ class RunConfig(pydantic.BaseModel):
     n_iter: int = pydantic.Field(gt=0)
     random_seed: int
     share_pc_scores: bool = False
-    pc_score_tolerance: float = pydantic.Field(default=1e-6, gt=0.0)
+    pc_score_tolerance: float = pydantic.Field(default=1e-10, gt=0.0)
+    svd_residual_tolerance: float = pydantic.Field(default=1e-3, gt=0.0)
 
     # centering_tolerance: float
     # h_orthonormality_tolerance: float
@@ -325,6 +326,89 @@ def main(grid: Grid, context: Context) -> None:
     # // STEP 8: Perform aggregate local h and finish
     #------------------------------------------------
     global_H_matrix = aggregator.aggregate_h2([final_stats["H_LOCAL"]])
+
+    # ------------------------------------------------------------------
+    # Final Rayleigh-Ritz refinement in the orthonormal H subspace.
+    # Each client keeps Z_s = A_s.T @ H locally and contributes only the
+    # small k-by-k matrix Z_s.T @ Z_s to the secure sum.
+    # ------------------------------------------------------------------
+    global_ritz_gram = aggregate(
+        "pca::compute_ritz_gram",
+        arrays={"H_GLOBAL": global_H_matrix},
+        clipping_range=rc.secagg_clipping_range_redcov,
+    )
+    if isinstance(global_ritz_gram, dict):
+        raise RuntimeError(
+            "Rayleigh-Ritz aggregation must return one k-by-k matrix"
+        )
+
+    ritz_rotation, refined_singular_values = (
+        aggregator.compute_ritz_rotation(global_ritz_gram)
+    )
+    global_H_matrix = global_H_matrix @ ritz_rotation
+    print(
+        "Rayleigh-Ritz singular values: "
+        f"{refined_singular_values}"
+    )
+
+    refined_stats = aggregate(
+        "pca::apply_ritz_rotation",
+        arrays={
+            "RITZ_ROTATION": ritz_rotation,
+            "SINGULAR_VALUES": refined_singular_values,
+        },
+        clipping_range=rc.secagg_clipping_range_power,
+    )
+    if not isinstance(refined_stats, dict):
+        raise RuntimeError(
+            "Rayleigh-Ritz finalization must return H_LOCAL and LOCAL_G_GRAM"
+        )
+
+    refined_g_gram = np.asarray(
+        refined_stats["LOCAL_G_GRAM"],
+        dtype=np.float64,
+    )
+    refined_g_error = float(
+        np.linalg.norm(refined_g_gram - expected_identity)
+    )
+    print(
+        "Refined global G orthonormality error: "
+        f"{refined_g_error:.6e}"
+    )
+    if not np.allclose(
+        refined_g_gram,
+        expected_identity,
+        rtol=1e-10,
+        atol=1e-10,
+    ):
+        raise RuntimeError(
+            "Rayleigh-Ritz G normalization failed: "
+            f"||sum_s(G_s.T @ G_s) - I||={refined_g_error:.6e}"
+        )
+
+    reconstructed_h = np.asarray(
+        refined_stats["H_LOCAL"],
+        dtype=np.float64,
+    )
+    target_h = global_H_matrix * refined_singular_values.reshape(1, -1)
+    residual_denominator = max(
+        float(np.linalg.norm(target_h)),
+        np.finfo(np.float64).eps,
+    )
+    svd_residual = float(
+        np.linalg.norm(reconstructed_h - target_h)
+        / residual_denominator
+    )
+    print(
+        "Final relative SVD residual ||A G - H Sigma|| / ||H Sigma||: "
+        f"{svd_residual:.6e}"
+    )
+    if svd_residual > rc.svd_residual_tolerance:
+        raise RuntimeError(
+            "Randomized SVD subspace has not sufficiently converged: "
+            f"residual={svd_residual:.6e}, "
+            f"tolerance={rc.svd_residual_tolerance:.6e}"
+        )
             
     replies = broadcast.send(
         "pca::get_h_and_compute_projections",

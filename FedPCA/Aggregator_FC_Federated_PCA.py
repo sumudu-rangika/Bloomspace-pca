@@ -256,6 +256,50 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
 
         return global_H_matrix
 
+    def compute_ritz_rotation(self, global_ritz_gram):
+        """Diagonalize the projected covariance in the final H subspace."""
+        gram = np.asarray(global_ritz_gram, dtype=np.float64)
+        expected_shape = (self.k, self.k)
+        if gram.shape != expected_shape:
+            raise ValueError(
+                "Expected a k-by-k Rayleigh-Ritz Gram matrix, received "
+                f"{gram.shape}; expected {expected_shape}"
+            )
+        if not np.all(np.isfinite(gram)):
+            raise ValueError("Rayleigh-Ritz Gram matrix contains non-finite values")
+
+        # Secure aggregation and floating-point summation can introduce a tiny
+        # asymmetry, so explicitly restore the mathematical symmetry first.
+        gram = 0.5 * (gram + gram.T)
+        eigenvalues, rotation = la.eigh(gram)
+        order = np.argsort(eigenvalues)[::-1]
+        eigenvalues = eigenvalues[order]
+        rotation = rotation[:, order]
+
+        scale = max(float(eigenvalues[0]), 1.0)
+        rank_tolerance = (
+            np.finfo(np.float64).eps
+            * max(gram.shape)
+            * scale
+        )
+        if np.any(eigenvalues <= rank_tolerance):
+            raise ValueError(
+                "Final projected covariance is rank deficient: "
+                f"eigenvalues={eigenvalues}"
+            )
+
+        # Eigenvector signs are arbitrary. Canonical signs make repeated runs
+        # and the saved PCA axes deterministic.
+        pivot_rows = np.argmax(np.abs(rotation), axis=0)
+        signs = np.where(
+            rotation[pivot_rows, np.arange(rotation.shape[1])] < 0.0,
+            -1.0,
+            1.0,
+        )
+        rotation = rotation * signs
+        singular_values = np.sqrt(eigenvalues)
+        return rotation, singular_values
+
 
     def aggregate_randomized(self, reduced_list):
         global_cov = np.zeros(reduced_list[0].shape)

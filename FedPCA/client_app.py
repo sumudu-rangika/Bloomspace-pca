@@ -404,6 +404,32 @@ def query(msg: Message, context: Context):
                 "LOCAL_G_GRAM": local_g_gram,
             }
         )
+
+    #------------------------------------------------------------
+    # // Build the small projected covariance for Rayleigh-Ritz
+    #------------------------------------------------------------
+    elif stage == "compute_ritz_gram":
+        h_basis = msg.content["arrays"]["H_GLOBAL"].numpy()
+        local_ritz_gram = pca.compute_local_ritz_gram(h_basis)
+
+        save_pca_state(context, pca)
+        return reply(arrays={"LOCAL_RITZ_GRAM": local_ritz_gram})
+
+    #----------------------------------------------------------
+    # // Rotate and finalize mutually consistent H, G, and S
+    #----------------------------------------------------------
+    elif stage == "apply_ritz_rotation":
+        rotation = msg.content["arrays"]["RITZ_ROTATION"].numpy()
+        singular_values = msg.content["arrays"]["SINGULAR_VALUES"].numpy()
+        result = pca.apply_ritz_rotation(rotation, singular_values)
+
+        save_pca_state(context, pca)
+        return reply(
+            arrays={
+                "H_LOCAL": result["H_LOCAL"],
+                "LOCAL_G_GRAM": result["LOCAL_G_GRAM"],
+            }
+        )
     
     #-----------------------
     # // compute projections

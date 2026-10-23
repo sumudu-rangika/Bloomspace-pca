@@ -48,6 +48,7 @@ class FCFederatedPCA:
         self.output_dir = None
         
         self.all_global_eigenvector_norms = []
+        self.ritz_scores = None
 
         #self.input_dir = "input_dir"
         #os.makedirs(self.input_dir, exist_ok=True)
@@ -380,6 +381,68 @@ class FCFederatedPCA:
         self.orthonormalisation_done = True
         self.computation_done = True
         self.send_data = False
+
+    def compute_local_ritz_gram(self, h_basis):
+        """Return this site's contribution to the projected covariance."""
+        h_basis = np.asarray(h_basis, dtype=np.float64)
+        expected_shape = (self.tabdata.scaled.shape[0], self.k)
+        if h_basis.shape != expected_shape:
+            raise ValueError(
+                "Invalid final H basis shape: "
+                f"{h_basis.shape}; expected {expected_shape}"
+            )
+        if not np.all(np.isfinite(h_basis)):
+            raise ValueError("Final H basis contains non-finite values")
+
+        self.pca.H = h_basis
+        self.ritz_scores = self.tabdata.scaled.T @ h_basis
+        return self.ritz_scores.T @ self.ritz_scores
+
+    def apply_ritz_rotation(self, rotation, singular_values):
+        """Create mutually consistent final H, G, and singular values."""
+        if self.ritz_scores is None:
+            raise RuntimeError(
+                "Rayleigh-Ritz scores are missing; compute the local Gram first"
+            )
+
+        rotation = np.asarray(rotation, dtype=np.float64)
+        singular_values = np.asarray(
+            singular_values,
+            dtype=np.float64,
+        ).reshape(-1)
+        expected_shape = (self.k, self.k)
+        if rotation.shape != expected_shape:
+            raise ValueError(
+                f"Invalid Rayleigh-Ritz rotation shape: {rotation.shape}; "
+                f"expected {expected_shape}"
+            )
+        if singular_values.size != self.k:
+            raise ValueError(
+                f"Expected {self.k} refined singular values, "
+                f"received {singular_values.size}"
+            )
+        if (
+            not np.all(np.isfinite(rotation))
+            or not np.all(np.isfinite(singular_values))
+            or np.any(singular_values <= 0.0)
+        ):
+            raise ValueError("Invalid Rayleigh-Ritz rotation or singular values")
+
+        final_h = self.pca.H @ rotation
+        final_scores = self.ritz_scores @ rotation
+        final_g = final_scores / singular_values.reshape(1, -1)
+
+        self.pca.H = final_h
+        self.pca.G = final_g
+        self.pca.S = singular_values
+        self.pca.projections = final_scores
+        self.ritz_scores = None
+
+        h_local = self.tabdata.scaled @ final_g
+        return {
+            "H_LOCAL": h_local,
+            "LOCAL_G_GRAM": final_g.T @ final_g,
+        }
 
 
     def compute_pc_scores(self):

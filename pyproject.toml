@@ -36,7 +36,9 @@ random-seed = 42
 
 # Sample-level PC scores remain at each client unless explicitly shared.
 share-pc-scores = false
-pc-score-tolerance = 1e-6
+pc-score-tolerance = 1e-10
+# Relative residual of the randomized approximation: ||A G - H Sigma||.
+svd-residual-tolerance = 1e-3
 
 
 secagg-mode = "basic" # "basic" or "off"
