@@ -4,6 +4,8 @@ import os
 import warnings
 import numpy as np
 import hashlib
+import pickle
+from pathlib import Path
 from typing import Any, Optional
 from flwr.app import Context, Message, MetricRecord, RecordDict, ArrayRecord, ConfigRecord
 from flwr.clientapp import ClientApp
@@ -19,8 +21,9 @@ from .utils import decode_complex_config, encode_complex_config
 # Flower ClientApp
 app = ClientApp()
 
-pca : Optional[FCFederatedPCA] = None
-PARTITION_ID : Optional[int] = None
+PCA_STATE_KEY = "pca-state"
+PCA_STATE_FILE_KEY = "pca-file"
+SCALED_DATA_FILE_KEY = "scaled-data-file"
 
 def init_pca(
     partition_id: int,
@@ -28,8 +31,7 @@ def init_pca(
     n_iter: int,
     data_dir: str,
     output_dir: str,
-):
-    global pca
+) -> FCFederatedPCA:
     pca = FCFederatedPCA()
 
     # Configure client-specific output directory once
@@ -70,6 +72,86 @@ def init_pca(
         f"output_dir={pca.output_dir}"
     )
 
+    return pca
+
+
+def _state_paths(context: Context) -> tuple[Path, Path]:
+    """Return node- and run-specific local state paths."""
+    partition_id = int(context.node_config["partition-id"])
+    state_dir = (
+        Path(str(context.run_config["output-dir"]))
+        / ".client_state"
+        / f"run_{context.run_id}"
+        / f"client_{partition_id}"
+    )
+    state_dir.mkdir(parents=True, exist_ok=True)
+    return state_dir / "pca.pkl", state_dir / "scaled.npy"
+
+
+def save_pca_state(
+    context: Context,
+    pca: FCFederatedPCA,
+    *,
+    persist_scaled: bool = False,
+) -> None:
+    """Persist one logical client's state without embedding the data matrix."""
+    pca_file, scaled_file = _state_paths(context)
+
+    if persist_scaled:
+        np.save(scaled_file, np.asarray(pca.tabdata.scaled))
+    elif not scaled_file.exists():
+        raise RuntimeError(
+            f"Scaled-data state file is missing: {scaled_file}"
+        )
+
+    scaled = pca.tabdata.scaled
+    pca.tabdata.scaled = None
+    temporary_file = pca_file.with_suffix(".tmp")
+    try:
+        with temporary_file.open("wb") as handle:
+            pickle.dump(pca, handle, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(temporary_file, pca_file)
+    finally:
+        pca.tabdata.scaled = scaled
+
+    context.state[PCA_STATE_KEY] = ConfigRecord(
+        {
+            PCA_STATE_FILE_KEY: str(pca_file),
+            SCALED_DATA_FILE_KEY: str(scaled_file),
+        }
+    )
+
+
+def load_pca_state(context: Context) -> FCFederatedPCA:
+    """Restore the PCA state belonging to the current logical client."""
+    if PCA_STATE_KEY not in context.state:
+        raise RuntimeError(
+            "PCA state is missing for this client. "
+            "The check_row_names stage must run first."
+        )
+
+    state_config = context.state[PCA_STATE_KEY]
+    pca_file = Path(str(state_config[PCA_STATE_FILE_KEY]))
+    scaled_file = Path(str(state_config[SCALED_DATA_FILE_KEY]))
+
+    if not pca_file.is_file() or not scaled_file.is_file():
+        raise RuntimeError(
+            "PCA state files are missing for this client: "
+            f"{pca_file}, {scaled_file}"
+        )
+
+    with pca_file.open("rb") as handle:
+        pca = pickle.load(handle)
+    if not isinstance(pca, FCFederatedPCA):
+        raise TypeError(
+            f"Invalid PCA state type: {type(pca).__name__}"
+        )
+
+    pca.tabdata.scaled = np.load(scaled_file, mmap_mode="r+")
+    if pca.pca is not None:
+        pca.pca.tabdata = pca.tabdata
+    return pca
+
 
 
 
@@ -77,6 +159,7 @@ def config_reply(msg: Message, context: Context):
     """Factory returning a reply callable with _stage, _partition_id, and automatic SecAgg masking."""
     incoming_cfg = decode_complex_config(msg.content.get("config", {}))
     stage = incoming_cfg.get("_stage")
+    partition_id = int(context.node_config["partition-id"])
 
     def reply(
         arrays: Optional[dict] = None,
@@ -85,9 +168,11 @@ def config_reply(msg: Message, context: Context):
         config: Optional[dict] = None,
         mask: bool = True,
     ) -> Message:
-        cfg: dict[str, Any] = {"_stage": stage, **(config or {})}
-        if PARTITION_ID is not None:
-            cfg["_partition_id"] = PARTITION_ID
+        cfg: dict[str, Any] = {
+            "_stage": stage,
+            "_partition_id": partition_id,
+            **(config or {}),
+        }
 
         records = RecordDict({"config": ConfigRecord(encode_complex_config(cfg))})
 
@@ -121,22 +206,28 @@ def secagg_handler(msg: Message, context: Context) -> Message:
 def query(msg: Message, context: Context):
     """ Client receives the initial message from the Server App; Starting the Client App """
 
-    global PARTITION_ID
-    if PARTITION_ID is None:
-        PARTITION_ID = int(context.node_config["partition-id"])
-
+    partition_id = int(context.node_config["partition-id"])
     config = decode_complex_config(msg.content.get("config", {}))
     stage = config.get("_stage")
     reply = config_reply(msg, context)
 
-    #-------------------------------------------------------
-    # // Preprocessing - read input files & collect metadata 
-    #-------------------------------------------------------
     if stage == "check_row_names":
         data_dir = str(context.run_config["data-dir"])
         output_dir = str(context.run_config["output-dir"])
-        init_pca(PARTITION_ID, int(config["k"]), int(config["n_iter"]), data_dir=data_dir, output_dir=output_dir)
+        pca = init_pca(
+            partition_id,
+            int(config["k"]),
+            int(config["n_iter"]),
+            data_dir=data_dir,
+            output_dir=output_dir,
+        )
+    else:
+        pca = load_pca_state(context)
 
+    #-------------------------------------------------------
+    # // Preprocessing - read input files & collect metadata
+    #-------------------------------------------------------
+    if stage == "check_row_names":
         result = pca.read_input_files(pca.tabdata)
         arrays = {
             "SAMPLE_COUNT": result["SAMPLE_COUNT"],
@@ -147,7 +238,13 @@ def query(msg: Message, context: Context):
             "n_features": int(pca.df.shape[0]),
         }
 
-        print(f"Client {PARTITION_ID}: {pca.df.shape[0]} features, {metadata['feature_hash']=}")
+        print(f"Client {partition_id}: {pca.df.shape[0]} features, {metadata['feature_hash']=}")
+
+        # The DataFrame and original matrix are no longer needed after
+        # validating feature identity; retain only the working matrix.
+        pca.df = None
+        pca.tabdata.data = None
+        save_pca_state(context, pca, persist_scaled=True)
         return reply(arrays=arrays, metadata=metadata, mask=False)
 
     #----------------------------------------------------------------
@@ -157,6 +254,7 @@ def query(msg: Message, context: Context):
         local_sums = pca.compute_sums()
 	
         #"col_count": col_count,
+        save_pca_state(context, pca)
         return reply(arrays={"local_sums": local_sums})
     
     #-----------------------------------------------------------------------
@@ -166,7 +264,8 @@ def query(msg: Message, context: Context):
         global_mean = msg.content["arrays"]["GLOBAL_MEAN"].numpy()
         result = pca.compute_sum_of_squares(global_mean)
 
-        sum_of_sqrs = result["SUM_OF_SQUARES"]        
+        sum_of_sqrs = result["SUM_OF_SQUARES"]
+        save_pca_state(context, pca)
         return reply(arrays={"sum_of_sqrs": sum_of_sqrs})
     
     #-------------------------------------------------------------------------------------------------------------------
@@ -190,6 +289,7 @@ def query(msg: Message, context: Context):
         result = pca.apply_scaling(incoming_data, highly_variable=True)
         print("Scaled data shape:", pca.tabdata.scaled.shape)
 
+        save_pca_state(context, pca, persist_scaled=True)
         return reply(arrays={"tabdata_scaled_shape": result}, mask=False)
 
     #--------------------------
@@ -203,6 +303,7 @@ def query(msg: Message, context: Context):
 
         result = pca.update_h(H_global, stage)
 
+        save_pca_state(context, pca)
         return reply(arrays={"H_LOCAL": result})
 
     #----------------------
@@ -214,6 +315,7 @@ def query(msg: Message, context: Context):
 
         result = pca.update_h(H_global, stage)
 
+        save_pca_state(context, pca)
         return reply(arrays={"REDUCED_COV": result})
 
     #--------------------------------------------------------------------------------
@@ -228,7 +330,8 @@ def query(msg: Message, context: Context):
         local_eigenvector_norm = pca.compute_local_eigenvector_norm(current_vector)
 
         print("compute_final_h/project_u() stage finished") 
-        
+
+        save_pca_state(context, pca)
         return reply(
             arrays={"LOCAL_EIGENVECTOR_NORM": local_eigenvector_norm["LOCAL_EIGENVECTOR_NORM"]}
         )
@@ -245,6 +348,7 @@ def query(msg: Message, context: Context):
         local_conorms = pca.calculate_local_vector_conorms(global_eigenvector_norm, current_vector)
         print("STEP 9: compute local_conorms finished")
 
+        save_pca_state(context, pca)
         return reply(arrays={"LOCAL_CONORMS": local_conorms["LOCAL_CONORMS"]})
     
     #----------------------
@@ -268,6 +372,7 @@ def query(msg: Message, context: Context):
 
         #print("STEP 9: compute  finished")
 
+        save_pca_state(context, pca)
         return reply(
             arrays={"LOCAL_ORTHOGONALISE": local_eigenvector_norm["LOCAL_EIGENVECTOR_NORM"]}
         )
@@ -280,6 +385,7 @@ def query(msg: Message, context: Context):
         pca.normalise_orthogonalised_matrix(global_eigenvector_norm)
         h_local = pca.send_h()
 
+        save_pca_state(context, pca)
         return reply(arrays={"H_LOCAL": h_local["H_LOCAL"]})
     
     #-----------------------
@@ -290,6 +396,7 @@ def query(msg: Message, context: Context):
         pca.save_h(global_H_matrix)
         projections = pca.compute_projections()
 
+        save_pca_state(context, pca)
         return reply(arrays={"PROJECTIONS": projections}, mask=False)
 
     #---------------------
@@ -316,6 +423,7 @@ def query(msg: Message, context: Context):
         # pca.copy_input_to_output()
 
         #tell server that this client finished
+        save_pca_state(context, pca)
         return reply(metrics={"FINISHED": 1.0})
 
 
