@@ -98,8 +98,18 @@ def main(grid: Grid, context: Context) -> None:
     # // STEP 2: Federated global mean calculation
     #---------------------------------------------
     #Receive local feature sums from clients, aggregate and broadcast global feature means to all clients 
-    sum_x = aggregate("pca::compute_means", clipping_range=rc.secagg_clipping_range_mean)
-    global_mean = aggregator.compute_means([sum_x])["MEANS"]
+    mean_stats = aggregate(
+        "pca::compute_means",
+        clipping_range=rc.secagg_clipping_range_mean,
+    )
+    if not isinstance(mean_stats, dict):
+        raise RuntimeError(
+            "Mean aggregation must return LOCAL_SUMS and VALID_COUNTS"
+        )
+    global_mean = aggregator.compute_means(
+        mean_stats["LOCAL_SUMS"],
+        mean_stats["VALID_COUNTS"],
+    )["MEANS"]
 
     log(
         INFO,
@@ -117,7 +127,7 @@ def main(grid: Grid, context: Context) -> None:
         arrays={"GLOBAL_MEAN": global_mean},
         clipping_range=rc.secagg_clipping_range_var,
     )
-    aggregate_results = aggregator.compute_std([sqrs_sums])
+    aggregate_results = aggregator.compute_std(sqrs_sums)
 
     #----------------------------------------------------------------------------
     # // STEP 4: Broadcast aggregate sum_of_sqrs to all clients for apply scaling
@@ -127,11 +137,35 @@ def main(grid: Grid, context: Context) -> None:
         arrays=aggregate_results,
     )
 
-    tabdata_scaled_shapes = []
+    tabdata_scaled_shapes: list[tuple[int, int]] = []
     for reply in replies:
-        tabdata_scaled_shape = reply.content["arrays"]["tabdata_scaled_shape"].numpy()
-        tabdata_scaled_shapes.append(tabdata_scaled_shape)
+        shape = np.asarray(
+            reply.content["arrays"]["tabdata_scaled_shape"].numpy(),
+            dtype=np.int64,
+        ).reshape(-1)
+        if shape.size != 2:
+            raise RuntimeError(
+                f"Client returned an invalid scaled-data shape: {shape}"
+            )
+        tabdata_scaled_shapes.append((int(shape[0]), int(shape[1])))
     print("tabdata_scaled_shapes:", tabdata_scaled_shapes)
+
+    scaled_feature_counts = {shape[0] for shape in tabdata_scaled_shapes}
+    if len(scaled_feature_counts) != 1:
+        raise RuntimeError(
+            "Clients retained different feature counts after preprocessing: "
+            f"{tabdata_scaled_shapes}"
+        )
+    n_features = scaled_feature_counts.pop()
+    if n_features < k:
+        raise ValueError(
+            f"Only {n_features} variable features remain, fewer than k={k}"
+        )
+    log(
+        INFO,
+        "Preprocessing retained %s globally aligned variable features",
+        n_features,
+    )
 
     #------------------------------------------------------------------------------
     # // STEP 5: Start power iteration; Server generates initial random H matrix

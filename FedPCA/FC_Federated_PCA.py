@@ -119,19 +119,19 @@ class FCFederatedPCA:
 
     def read_input_files(self, tabdata):
         self.progress = 0.1
-        self.tabdata = tabdata 
+        self.tabdata = tabdata
         #self.tabdata = TabData.from_file(self.input_file, header=self.has_colnames,
         #                                 index=self.has_rownames, sep=self.sep)
 
-        #if self.log_transform:
-        #    print('Log Transform performed')
-        #    self.tabdata.scaled = np.log2(self.tabdata.scaled+1)
-        self.tabdata.scaled = np.log2(self.tabdata.scaled+1)
-       
-        nans = np.sum(np.isnan(self.tabdata.scaled), axis=1)
-        infs = np.sum(np.isinf(self.tabdata.scaled), axis=1)
-        isneginf = np.sum(np.isneginf(self.tabdata.scaled), axis=1)
-        nans = np.sum([nans, isneginf, infs], axis=0)
+        # Genotype dosages must remain on their original additive scale.
+        # Treat every non-finite value as missing for federated statistics.
+        self.tabdata.scaled = np.asarray(
+            self.tabdata.scaled,
+            dtype=np.float64,
+        )
+        self.tabdata.scaled[~np.isfinite(self.tabdata.scaled)] = np.nan
+
+        nans = np.sum(~np.isfinite(self.tabdata.scaled), axis=1)
         self.out = {"ROW_NAMES" : self.tabdata.rows, "SAMPLE_COUNT": self.tabdata.col_count, "NAN": nans}
         return self.out
     
@@ -179,13 +179,18 @@ class FCFederatedPCA:
 
 
     def compute_sums(self):
-        self.sums = np.nansum(self.tabdata.scaled, axis=1)
-        self.out = {"SUMS": self.sums, "SAMPLE_COUNT": self.tabdata.col_count}
-        
-        return (
-                self.sums
-                #self.tabdata.col_count
-        )        
+        finite = np.isfinite(self.tabdata.scaled)
+        self.sums = np.sum(
+            np.where(finite, self.tabdata.scaled, 0.0),
+            axis=1,
+            dtype=np.float64,
+        )
+        self.valid_counts = np.sum(finite, axis=1, dtype=np.int64)
+        self.out = {
+            "LOCAL_SUMS": self.sums,
+            "VALID_COUNTS": self.valid_counts,
+        }
+        return self.out
 
     def compute_sum_of_squares(self, global_mean):
         print("global_mean shape:", global_mean.shape)
@@ -195,40 +200,60 @@ class FCFederatedPCA:
         #self.means = global_mean.reshape((-1, 1))
         self.means = global_mean.reshape((len(global_mean),1))
         print(self.means.shape)
-        self.sos = np.nansum(np.square(self.tabdata.scaled-self.means), axis=1)
+        centered = self.tabdata.scaled - self.means
+        centered[~np.isfinite(centered)] = 0.0
+        self.sos = np.einsum(
+            "ij,ij->i",
+            centered,
+            centered,
+            dtype=np.float64,
+        )
         self.out = {"SUM_OF_SQUARES": self.sos.flatten()}
-        return self.out        
+        return self.out
 
     def apply_scaling(self, incoming, highly_variable=True):
         self.std = incoming["STDS"].reshape((len(incoming["STDS"]),1))
         self.variances = incoming["VARIANCES"]
         remove = incoming["REMOVE"] # remove due to 0
         select = incoming["SELECT"] # select due to highly var
-        # for row in range(self.tabdata.scaled.shape[0]):
-        #     self.tabdata.scaled[row, :]= self.tabdata.scaled[row, :]- self.means[row,0]
-        if self.center:
-            self.tabdata.scaled = np.subtract(self.tabdata.scaled,self.means)
+        select = np.asarray(select, dtype=np.int64)
+        remove = np.asarray(remove, dtype=np.int64)
 
-        # self.tabdata.scaled = np.delete(self.tabdata.scaled, remove)
-        # self.tabdata.rows = np.delete(self.tabdata.rows, remove)
+        if select.size == 0:
+            raise ValueError("No variable features remain after preprocessing")
+        if np.intersect1d(select, remove).size:
+            raise ValueError("Selected features include zero-variance features")
+
+        # Subset before division so zero-variance features are never divided by zero.
+        scaled = self.tabdata.scaled[select, :]
+        means = self.means[select, :]
+        std = self.std[select, :]
+
+        if not np.all(np.isfinite(std)) or np.any(std <= 0.0):
+            raise ValueError("Selected features contain invalid standard deviations")
+
+        if self.center:
+            scaled = scaled - means
         if self.unit_variance:
-            self.tabdata.scaled = self.tabdata.scaled/self.std
+            scaled = scaled / std
 
         if self.center:
-            # impute. After centering, the mean should be 0, so this effectively mean imputation
-            self.tabdata.scaled = np.nan_to_num(self.tabdata.scaled, nan=0, posinf=0, neginf=0)
+            # Missing values become zero after centering: global-mean imputation.
+            scaled = np.nan_to_num(scaled, nan=0.0, posinf=0.0, neginf=0.0)
         else:
-            # impute
-            self.tabdata.scaled = np.where(np.isnan(self.tabdata.scaled), self.means, self.tabdata.scaled)
+            scaled = np.where(np.isnan(scaled), means, scaled)
 
-        #print(select)
-        #print(remove)
-        if highly_variable:
-
-            self.tabdata.scaled = self.tabdata.scaled[select, :]
-            self.tabdata.rows = self.tabdata.rows[select]
-            print('Selected')
-        return self.tabdata.scaled.shape[0]
+        self.tabdata.scaled = scaled
+        self.tabdata.rows = self.tabdata.rows[select]
+        self.tabdata.row_count = int(select.size)
+        self.means = means
+        self.std = std
+        self.variances = np.asarray(self.variances)[select]
+        print(
+            f"Retained {select.size} variable features; "
+            f"removed {remove.size} invalid/constant features"
+        )
+        return np.asarray(self.tabdata.scaled.shape, dtype=np.int64)
 
 
     def update_h(self, H_global, stage):

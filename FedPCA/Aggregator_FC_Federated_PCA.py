@@ -70,56 +70,84 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         data_print(values_per_row)
         print('[API] [COORDINATOR] row names identified!')
 
-    def compute_means(self, local_sums):
-        data_print(local_sums)
-        my_sums = []
-        my_samples = self.total_samples
-        for local_sum in local_sums:
-            my_sums.append(local_sum)
-    
-        my_sums = np.stack(my_sums)
-        my_sums = np.nansum(my_sums, axis=0)
+    def compute_means(self, global_sums, valid_counts):
+        global_sums = np.asarray(global_sums, dtype=np.float64)
+        valid_counts = np.rint(
+            np.asarray(valid_counts, dtype=np.float64)
+        ).astype(np.int64)
 
-        my_sums = my_sums / my_samples
-        #my_sums = my_sums/self.values_per_row
-        print('SUMS')
-        data_print(my_sums)
-        print("TOTAL_SAMPLES:", my_samples)
-        self.out = {"MEANS" : my_sums }
-        self.number_of_samples = my_samples
-        #return self.out, self.number_of_samples
+        if global_sums.shape != valid_counts.shape:
+            raise ValueError(
+                "Global sums and valid counts have different shapes: "
+                f"{global_sums.shape} vs {valid_counts.shape}"
+            )
+        if np.any(valid_counts <= 0):
+            bad = np.flatnonzero(valid_counts <= 0)
+            raise ValueError(
+                f"{bad.size} features have no observed genotype values"
+            )
+
+        means = global_sums / valid_counts
+        self.values_per_row = valid_counts
+        self.feature_counts = valid_counts
+        self.out = {"MEANS": means}
+        self.number_of_samples = self.total_samples
+
+        print("TOTAL_SAMPLES:", self.total_samples)
+        print(
+            "Per-feature valid counts: "
+            f"min={int(valid_counts.min())}, "
+            f"max={int(valid_counts.max())}"
+        )
         return self.out
 
-    def compute_std(self, sum_of_sqrs):
-        my_ssq  = []
-        for s in sum_of_sqrs:
-            data_print(s)
-            my_ssq.append(s)
-        my_ssq = np.stack(my_ssq)
-        my_ssq = np.nansum(my_ssq, axis=0)
-        #print('COMPUTE STD')
-        #print(my_ssq)
-        #val_per_row = [v-1 for v in self.values_per_row]
-        #variances = my_ssq/(val_per_row)
-        
-        variances = my_ssq / (self.total_samples - 1)
-        my_ssq = np.sqrt(variances)
-        self.std = my_ssq
-        #print('STD')
-        #print(self.std)
+    def compute_std(self, global_sum_of_squares):
+        sum_of_squares = np.asarray(
+            global_sum_of_squares,
+            dtype=np.float64,
+        )
+        valid_counts = np.asarray(self.feature_counts, dtype=np.int64)
+
+        if sum_of_squares.shape != valid_counts.shape:
+            raise ValueError(
+                "Sum-of-squares and valid counts have different shapes: "
+                f"{sum_of_squares.shape} vs {valid_counts.shape}"
+            )
+
+        # Small negative values can arise from numerical aggregation noise.
+        sum_of_squares = np.maximum(sum_of_squares, 0.0)
+        variances = np.full(sum_of_squares.shape, np.nan, dtype=np.float64)
+        estimable = valid_counts > 1
+        variances[estimable] = (
+            sum_of_squares[estimable]
+            / (valid_counts[estimable] - 1)
+        )
+
+        std = np.sqrt(variances)
+        variable = estimable & np.isfinite(std) & (std > 1e-12)
+        remove = np.flatnonzero(~variable).astype(np.int64)
+        eligible = np.flatnonzero(variable).astype(np.int64)
 
         if self.perc_highly_var is not None:
-            #hv = int(np.floor(self.tabdata.scaled.shape[0] * self.perc_highly_var))
-            hv = int(np.floor(len(self.std) * self.perc_highly_var))
+            n_keep = max(
+                1,
+                int(np.floor(eligible.size * self.perc_highly_var)),
+            )
+            ranked = eligible[
+                np.argsort(-variances[eligible], kind="stable")[:n_keep]
+            ]
+            select = np.sort(ranked)
         else:
-            # select all genes
-            #hv = self.tabdata.scaled.shape[0]
-            hv = len(self.std)
+            select = eligible
 
-        remove = np.where(self.std.flatten()==0)[0]
-        # Round to 4 decimals to eliminate SecAgg quantization jitter, break ties by feature index
-        stds_rounded = np.round(self.std.flatten(), decimals=4)
-        select = np.lexsort((np.arange(len(stds_rounded)), -stds_rounded))[:hv]
+        if select.size == 0:
+            raise ValueError("No variable features remain after preprocessing")
+
+        self.std = std
+        print(
+            f"Preprocessing retained {select.size}/{std.size} features "
+            f"and removed {remove.size}"
+        )
 
         #REM = self.tabdata.rows[remove]
         #SEL = self.tabdata.rows[select]
@@ -127,7 +155,12 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         #print(SEL)
         #print(remove)
         #print(REM)
-        self.out = {"STDS" : self.std, "SELECT": select, "REMOVE": remove, "VARIANCES": variances}
+        self.out = {
+            "STDS": self.std,
+            "SELECT": select,
+            "REMOVE": remove,
+            "VARIANCES": variances,
+        }
         return self.out
 
     def compute_h_local_g(self):
