@@ -5,6 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "test-FedPCA4"
 version = "0.1.0"
+description = "Federated PCA workflow implemented with Flower"
 dependencies = [
     "flwr[simulation]>=1.29",
     "numpy",
@@ -23,15 +24,23 @@ serverapp = "FedPCA.server_app:app"
 clientapp = "FedPCA.client_app:app"
 
 [tool.flwr.app.config]
-data-dir = "./dataset/WP6/T6.1/TGP_testdata"
+data-dir = "./datasets/WP6/T6.1/TGP_testdata"
 output-dir = "./FedPCA/output_dir"
 
 expected-clients = 2
 num-server-rounds = 3
 #fraction-sample = 1.0
 num-components = 10
-n-iter = 5
+n-iter = 10
 random-seed = 42
+
+# Sample-level PC scores remain at each client unless explicitly shared.
+share-pc-scores = false
+pc-score-tolerance = 1e-10
+# Allows the small fixed-point rounding error in securely aggregated G.T @ G.
+g-orthonormality-tolerance = 1e-8
+# Relative residual of the randomized approximation: ||A G - H Sigma||.
+svd-residual-tolerance = 1e-3
 
 
 secagg-mode = "basic" # "basic" or "off"

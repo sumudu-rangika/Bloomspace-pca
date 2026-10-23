@@ -1,5 +1,5 @@
 from .FC_Federated_PCA import FCFederatedPCA
-from .utils import get_svds_seed, data_print
+from .utils import data_print
 import  numpy as np
 from .Steps import Step
 import scipy as sc
@@ -11,16 +11,28 @@ from . import shared_functions as sh
 #from .COParams import COParams
 
 class AggregatorFCFederatedPCA(FCFederatedPCA):
-    def __init__(self, k, n_iter):
+    def __init__(self, k, n_iter, random_seed=None):
         self.dummy = None
         self.coordinator = True
-        FCFederatedPCA.__init__(self)
+        FCFederatedPCA.__init__(
+            self,
+            k=k,
+            n_iter=n_iter,
+            random_seed=random_seed,
+        )
         
         self.n_iter = n_iter
         self.k = k
         self.total_samples = None
         self.orthonormalisation_done = False
         self.perc_highly_var = None
+
+    @staticmethod
+    def _canonical_qr(matrix):
+        """Return Q with non-negative diagonal entries in R."""
+        q_matrix, r_matrix = la.qr(matrix, mode="economic")
+        signs = np.where(np.diag(r_matrix) < 0.0, -1.0, 1.0)
+        return q_matrix * signs
    
     def unify_row_names(self, incoming):
         '''
@@ -70,56 +82,91 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         data_print(values_per_row)
         print('[API] [COORDINATOR] row names identified!')
 
-    def compute_means(self, local_sums):
-        data_print(local_sums)
-        my_sums = []
-        my_samples = self.total_samples
-        for local_sum in local_sums:
-            my_sums.append(local_sum)
-    
-        my_sums = np.stack(my_sums)
-        my_sums = np.nansum(my_sums, axis=0)
+    def compute_means(self, global_sums, valid_counts):
+        global_sums = np.asarray(global_sums, dtype=np.float64)
+        valid_counts = np.rint(
+            np.asarray(valid_counts, dtype=np.float64)
+        ).astype(np.int64)
 
-        my_sums = my_sums / my_samples
-        #my_sums = my_sums/self.values_per_row
-        print('SUMS')
-        data_print(my_sums)
-        print("TOTAL_SAMPLES:", my_samples)
-        self.out = {"MEANS" : my_sums }
-        self.number_of_samples = my_samples
-        #return self.out, self.number_of_samples
+        if global_sums.shape != valid_counts.shape:
+            raise ValueError(
+                "Global sums and valid counts have different shapes: "
+                f"{global_sums.shape} vs {valid_counts.shape}"
+            )
+        if np.any(valid_counts <= 0):
+            bad = np.flatnonzero(valid_counts <= 0)
+            raise ValueError(
+                f"{bad.size} features have no observed genotype values"
+            )
+
+        means = global_sums / valid_counts
+        self.values_per_row = valid_counts
+        self.feature_counts = valid_counts
+        self.out = {"MEANS": means}
+        self.number_of_samples = self.total_samples
+
+        print("TOTAL_SAMPLES:", self.total_samples)
+        print(
+            "Per-feature valid counts: "
+            f"min={int(valid_counts.min())}, "
+            f"max={int(valid_counts.max())}"
+        )
         return self.out
 
-    def compute_std(self, sum_of_sqrs):
-        my_ssq  = []
-        for s in sum_of_sqrs:
-            data_print(s)
-            my_ssq.append(s)
-        my_ssq = np.stack(my_ssq)
-        my_ssq = np.nansum(my_ssq, axis=0)
-        #print('COMPUTE STD')
-        #print(my_ssq)
-        #val_per_row = [v-1 for v in self.values_per_row]
-        #variances = my_ssq/(val_per_row)
-        
-        variances = my_ssq / (self.total_samples - 1)
-        my_ssq = np.sqrt(variances)
-        self.std = my_ssq
-        #print('STD')
-        #print(self.std)
+    def compute_std(self, global_sum_of_squares):
+        sum_of_squares = np.asarray(
+            global_sum_of_squares,
+            dtype=np.float64,
+        )
+        valid_counts = np.asarray(self.feature_counts, dtype=np.int64)
+
+        if sum_of_squares.shape != valid_counts.shape:
+            raise ValueError(
+                "Sum-of-squares and valid counts have different shapes: "
+                f"{sum_of_squares.shape} vs {valid_counts.shape}"
+            )
+
+        # Small negative values can arise from numerical aggregation noise.
+        sum_of_squares = np.maximum(sum_of_squares, 0.0)
+        variances = np.full(sum_of_squares.shape, np.nan, dtype=np.float64)
+        estimable = valid_counts > 1
+        variances[estimable] = (
+            sum_of_squares[estimable]
+            / (valid_counts[estimable] - 1)
+        )
+
+        std = np.sqrt(variances)
+        variable = estimable & np.isfinite(std) & (std > 1e-12)
+        remove = np.flatnonzero(~variable).astype(np.int64)
+        eligible = np.flatnonzero(variable).astype(np.int64)
 
         if self.perc_highly_var is not None:
-            #hv = int(np.floor(self.tabdata.scaled.shape[0] * self.perc_highly_var))
-            hv = int(np.floor(len(self.std) * self.perc_highly_var))
+            n_keep = max(
+                1,
+                int(np.floor(eligible.size * self.perc_highly_var)),
+            )
+            ranked = eligible[
+                np.argsort(-variances[eligible], kind="stable")[:n_keep]
+            ]
+            select = np.sort(ranked)
         else:
-            # select all genes
-            #hv = self.tabdata.scaled.shape[0]
-            hv = len(self.std)
+            select = eligible
 
-        remove = np.where(self.std.flatten()==0)[0]
-        # Round to 4 decimals to eliminate SecAgg quantization jitter, break ties by feature index
-        stds_rounded = np.round(self.std.flatten(), decimals=4)
-        select = np.lexsort((np.arange(len(stds_rounded)), -stds_rounded))[:hv]
+        if select.size == 0:
+            raise ValueError("No variable features remain after preprocessing")
+
+        self.std = std
+        # After global mean imputation and sample-standard-deviation scaling,
+        # each retained feature contributes (n_valid - 1) to ||A||_F^2.
+        # This gives the exact denominator for PCA explained-variance ratios
+        # without sharing any client-level scores.
+        total_sum_squares = float(
+            np.sum(valid_counts[select] - 1, dtype=np.float64)
+        )
+        print(
+            f"Preprocessing retained {select.size}/{std.size} features "
+            f"and removed {remove.size}"
+        )
 
         #REM = self.tabdata.rows[remove]
         #SEL = self.tabdata.rows[select]
@@ -127,7 +174,16 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         #print(SEL)
         #print(remove)
         #print(REM)
-        self.out = {"STDS" : self.std, "SELECT": select, "REMOVE": remove, "VARIANCES": variances}
+        self.out = {
+            "STDS": self.std,
+            "SELECT": select,
+            "REMOVE": remove,
+            "VARIANCES": variances,
+            "TOTAL_SUM_SQUARES": np.asarray(
+                [total_sum_squares],
+                dtype=np.float64,
+            ),
+        }
         return self.out
 
     def compute_h_local_g(self):
@@ -173,7 +229,7 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
             global_HI_matrix += m
             #global_HI_matrix += m[COParams.H_LOCAL.n]
         print('H matrices added up')
-        global_HI_matrix, R = la.qr(global_HI_matrix, mode='economic')
+        global_HI_matrix = self._canonical_qr(global_HI_matrix)
 
         print("///////////////////////", self.iteration_counter)
         # The previous H matrix is stored in the global variable
@@ -201,9 +257,53 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
             global_H_matrix += m
             #global_HI_matrix += m[COParams.H_LOCAL.n]
         print('H matrices added up')
-        global_H_matrix, R = la.qr(global_H_matrix, mode='economic')
+        global_H_matrix = self._canonical_qr(global_H_matrix)
 
         return global_H_matrix
+
+    def compute_ritz_rotation(self, global_ritz_gram):
+        """Diagonalize the projected covariance in the final H subspace."""
+        gram = np.asarray(global_ritz_gram, dtype=np.float64)
+        expected_shape = (self.k, self.k)
+        if gram.shape != expected_shape:
+            raise ValueError(
+                "Expected a k-by-k Rayleigh-Ritz Gram matrix, received "
+                f"{gram.shape}; expected {expected_shape}"
+            )
+        if not np.all(np.isfinite(gram)):
+            raise ValueError("Rayleigh-Ritz Gram matrix contains non-finite values")
+
+        # Secure aggregation and floating-point summation can introduce a tiny
+        # asymmetry, so explicitly restore the mathematical symmetry first.
+        gram = 0.5 * (gram + gram.T)
+        eigenvalues, rotation = la.eigh(gram)
+        order = np.argsort(eigenvalues)[::-1]
+        eigenvalues = eigenvalues[order]
+        rotation = rotation[:, order]
+
+        scale = max(float(eigenvalues[0]), 1.0)
+        rank_tolerance = (
+            np.finfo(np.float64).eps
+            * max(gram.shape)
+            * scale
+        )
+        if np.any(eigenvalues <= rank_tolerance):
+            raise ValueError(
+                "Final projected covariance is rank deficient: "
+                f"eigenvalues={eigenvalues}"
+            )
+
+        # Eigenvector signs are arbitrary. Canonical signs make repeated runs
+        # and the saved PCA axes deterministic.
+        pivot_rows = np.argmax(np.abs(rotation), axis=0)
+        signs = np.where(
+            rotation[pivot_rows, np.arange(rotation.shape[1])] < 0.0,
+            -1.0,
+            1.0,
+        )
+        rotation = rotation * signs
+        singular_values = np.sqrt(eigenvalues)
+        return rotation, singular_values
 
 
     def aggregate_randomized(self, reduced_list):
@@ -223,41 +323,57 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         if self.k >= min(global_cov.shape):
             print('resetting k')
             self.k = min(global_cov.shape) - 1
-        u, s, v = lsa.svds(global_cov, k=self.k, rng=get_svds_seed())
+        u, s, v = lsa.svds(
+            global_cov,
+            k=self.k,
+            rng=self.random_seed,
+        )
         u = np.flip(u, axis=1)
         #self.out = {COParams.U.n: u}
         return u
 
     def aggregate_eigenvector_norms(self, local_eigenvector_norm_list):
-        data_print(local_eigenvector_norm_list)
-        eigenvector_norm = 0
-        for v in local_eigenvector_norm_list:
-            eigenvector_norm = eigenvector_norm + v
-        eigenvector_norm = np.sqrt(eigenvector_norm)
-        # increment the vector index after sending back the norm
-        #if self.current_vector >= self.k:
-        #    self.orthonormalisation_done = True
-        self.out = {"GLOBAL_EIGENVECTOR_NORM": eigenvector_norm, "ORTHONORMALISATION_DONE": self.orthonormalisation_done}
+        norm_squared = float(
+            np.sum(
+                [
+                    np.asarray(value, dtype=np.float64).sum()
+                    for value in local_eigenvector_norm_list
+                ]
+            )
+        )
+        if not np.isfinite(norm_squared) or norm_squared <= np.finfo(np.float64).eps:
+            raise ValueError(
+                "Cannot normalize a zero or non-finite distributed vector: "
+                f"squared norm={norm_squared}"
+            )
+
+        eigenvector_norm = float(np.sqrt(norm_squared))
+        self.out = {
+            "GLOBAL_EIGENVECTOR_NORM": eigenvector_norm,
+            "ORTHONORMALISATION_DONE": self.orthonormalisation_done,
+        }
         self.computation_done = True
         self.send_data = True
-        #return True
         return (
-                eigenvector_norm,
-                self.orthonormalisation_done
+            eigenvector_norm,
+            self.orthonormalisation_done,
         )
 
 
     
     def aggregate_conorms(self, local_conorms_list):
-        print('aggregating co norms')
-        data_print(local_conorms_list)
-        if self.use_smpc:
-            #conorms = np.array(incoming[0][COParams.LOCAL_CONORMS.n])
-            conorms = np.array(local_conorms_list[0], dtype=np.float64)
-        else:
-            conorms = np.zeros(len(local_conorms_list[0]))
-            for n in local_conorms_list:
-                conorms = np.sum([conorms, n], axis=0)
+        if not local_conorms_list:
+            raise ValueError("No local Gram-Schmidt coefficients were received")
+
+        arrays = [
+            np.asarray(value, dtype=np.float64).reshape(-1)
+            for value in local_conorms_list
+        ]
+        expected_shape = arrays[0].shape
+        if any(array.shape != expected_shape for array in arrays):
+            raise ValueError("Clients returned inconsistent conorm shapes")
+
+        conorms = np.sum(arrays, axis=0)
         self.out = {"GLOBAL_CONORMS": conorms}
         self.computation_done = True
         self.send_data = True
@@ -272,11 +388,22 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         self.send_data = self.use_smpc
         return True
 
-    def redistribute_projections(self, projections_list):
-        #myproj = []
-        #for n in projections_list:
-        #    myproj.append(n)
-        #myproj = np.concatenate(myproj, axis=0)
-        myproj = np.concatenate(projections_list, axis=1)
-        self.out = {"PROJECTIONS":myproj}
+    def pool_pc_scores(self, score_list):
+        """Stack optional sample-level PC scores in client order."""
+        if not score_list:
+            raise ValueError("No local PC-score matrices were received")
+
+        arrays = [
+            np.asarray(scores, dtype=np.float64)
+            for scores in score_list
+        ]
+        n_components = arrays[0].shape[1]
+        if any(
+            scores.ndim != 2 or scores.shape[1] != n_components
+            for scores in arrays
+        ):
+            raise ValueError("Clients returned inconsistent PC-score shapes")
+
+        pooled = np.concatenate(arrays, axis=0)
+        self.out = {"PC_SCORES": pooled}
         return self.out
