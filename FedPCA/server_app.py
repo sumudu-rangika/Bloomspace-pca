@@ -344,15 +344,29 @@ def validate_feature_alignment(
     """Verify identical feature count, IDs, and ordering at every client."""
     hashes: list[str] = []
     feature_counts: list[int] = []
+    partition_ids: list[int] = []
 
     for reply in replies:
         metadata = reply.content["metadata"]
         hashes.append(str(metadata["feature_hash"]))
         feature_counts.append(int(metadata["n_features"]))
+        try:
+            partition_ids.append(
+                int(reply.content["config"]["_partition_id"])
+            )
+        except KeyError as exc:
+            raise RuntimeError(
+                "Feature-validation reply is missing _partition_id"
+            ) from exc
 
     if len(hashes) != expected_clients:
         raise RuntimeError(
             f"Feature validation received {len(hashes)}/{expected_clients} clients"
+        )
+    if len(set(partition_ids)) != expected_clients:
+        raise RuntimeError(
+            "Expected unique client partition IDs, received "
+            f"{partition_ids}. Client state may be shared between SuperNodes."
         )
     if len(set(feature_counts)) != 1:
         raise ValueError(
