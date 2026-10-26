@@ -9,7 +9,8 @@ cd "$REPOSITORY_ROOT"
 
 PYTHON="${PYTHON:-$REPOSITORY_ROOT/.venv/bin/python}"
 FLOWER="${FLOWER:-$REPOSITORY_ROOT/.venv/bin/flwr}"
-DATA_DIR="${DATA_DIR:-$REPOSITORY_ROOT/datasets/test_data}"
+#DATA_DIR="${DATA_DIR:-$REPOSITORY_ROOT/datasets/test_data}"
+DATA_DIR="${DATA_DIR:-/PROJECTS/GOE/TGP_HGDP}"
 NUM_COMPONENTS="${NUM_COMPONENTS:-3}"
 N_ITER="${N_ITER:-10}"
 RANDOM_SEED="${RANDOM_SEED:-42}"
@@ -57,7 +58,10 @@ if [[ -n "${TEST_OUTPUT_ROOT:-}" ]]; then
     OUTPUT_ROOT="$TEST_OUTPUT_ROOT"
     mkdir -p "$OUTPUT_ROOT"
 else
-    OUTPUT_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/bloomspace-pca-test.XXXXXX")"
+    #OUTPUT_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/bloomspace-pca-test.XXXXXX")"
+    BASE_DIR="/WORKING_DIRECTORY/ssamarasinghe/Fed_PCA_testing/FedPCA_23102026_main/Bloomspace-pca"
+    mkdir -p "$BASE_DIR"
+    OUTPUT_ROOT="$(mktemp -d "$BASE_DIR/bloomspace-pca-test.XXXXXX")"
 fi
 
 PLAIN_OUTPUT="$OUTPUT_ROOT/plain"
@@ -71,7 +75,7 @@ fi
 
 mkdir -p "$PLAIN_OUTPUT" "$SECURE_OUTPUT"
 
-export FLWR_DISABLE_RUNTIME_DEPENDENCY_INSTALLATION=1
+#export FLWR_DISABLE_RUNTIME_DEPENDENCY_INSTALLATION=1
 export FLWR_LOG_LEVEL="${FLWR_LOG_LEVEL:-INFO}"
 export SVDS_RANDOM_STATE="$RANDOM_SEED"
 
