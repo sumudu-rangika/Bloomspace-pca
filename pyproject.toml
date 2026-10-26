@@ -27,7 +27,7 @@ clientapp = "FedPCA.client_app:app"
 data-dir = "./datasets/WP6/T6.1/TGP_testdata"
 output-dir = "./FedPCA/output_dir"
 
-expected-clients = 2
+expected-clients = 4
 num-server-rounds = 3
 #fraction-sample = 1.0
 num-components = 10
