@@ -1,11 +1,20 @@
 
 # Inputs
-/data
-/datasets/test_data
-/datasets/WP6
+#/data
+#/datasets/test_data
+#/datasets/WP6
 
 # Outputs
-FedPCA/output_dir
+#FedPCA/output_dir
+/WORKING_DIRECTORY/ssamarasinghe/Fed_PCA_testing/FedPCA_23102026_main/Bloomspace-pca/old_results
+/WORKING_DIRECTORY/ssamarasinghe/Fed_PCA_testing/FedPCA_23102026_main/Bloomspace-pca/output_dir1
+/WORKING_DIRECTORY/ssamarasinghe/Fed_PCA_testing/FedPCA_23102026_main/Bloomspace-pca/output_dir2
+/WORKING_DIRECTORY/ssamarasinghe/Fed_PCA_testing/FedPCA_23102026_main/Bloomspace-pca/output_dir3
+/WORKING_DIRECTORY/ssamarasinghe/Fed_PCA_testing/FedPCA_23102026_main/Bloomspace-pca/output_dir_test1
+/WORKING_DIRECTORY/ssamarasinghe/Fed_PCA_testing/FedPCA_23102026_main/Bloomspace-pca/federated_pca_4_clients.png
+/WORKING_DIRECTORY/ssamarasinghe/Fed_PCA_testing/FedPCA_23102026_main/Bloomspace-pca/bloomspace-pca-test.dA5dgc
+/WORKING_DIRECTORY/ssamarasinghe/Fed_PCA_testing/FedPCA_23102026_main/Bloomspace-pca/bloomspace-pca-test.ZSkjLF
+/WORKING_DIRECTORY/ssamarasinghe/Fed_PCA_testing/FedPCA_23102026_main/Bloomspace-pca/bloomspace-pca-test.Tx6DZY
 
 ### Python ###
 # Byte-compiled / optimized / DLL files
