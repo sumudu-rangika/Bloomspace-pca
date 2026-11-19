@@ -598,11 +598,14 @@ def main() -> int:
         default=Path(os.environ.get("OUTPUT_DIR", str(repo_root / "FedPCA" / "output_dir"))),
         help="Base output directory for client results.",
     )
+    default_ca = repo_root / "certificates" / "ca.crt"
+    if not default_ca.is_file() and (repo_root / "certificates" / "goe-ca.crt").is_file():
+        default_ca = repo_root / "certificates" / "goe-ca.crt"
     parser.add_argument(
         "--root-certificates",
         type=Path,
-        default=Path(os.environ.get("ROOT_CERTIFICATES", str(repo_root / "certificates" / "ca.crt"))),
-        help="Path to Root CA certificate (ca.crt).",
+        default=Path(os.environ.get("ROOT_CERTIFICATES", str(default_ca))),
+        help="Path to Root CA certificate (default: certificates/ca.crt or certificates/goe-ca.crt).",
     )
     parser.add_argument(
         "--host",

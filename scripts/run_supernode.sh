@@ -15,7 +15,11 @@ DATA_FILE="${DATA_FILE:-}"
 CLIENTAPP_HOST="${CLIENTAPP_HOST:-127.0.0.1}"
 CLIENTAPP_PORT=""
 
-ROOT_CERTIFICATES="${ROOT_CERTIFICATES:-$SCRIPT_DIR/certificates/ca.crt}"
+DEFAULT_CA="$SCRIPT_DIR/certificates/ca.crt"
+if [ ! -f "$DEFAULT_CA" ] && [ -f "$SCRIPT_DIR/certificates/goe-ca.crt" ]; then
+  DEFAULT_CA="$SCRIPT_DIR/certificates/goe-ca.crt"
+fi
+ROOT_CERTIFICATES="${ROOT_CERTIFICATES:-$DEFAULT_CA}"
 FORCE_INSECURE=false
 
 while [[ $# -gt 0 ]]; do
