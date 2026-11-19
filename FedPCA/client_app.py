@@ -24,6 +24,49 @@ app = ClientApp()
 PCA_STATE_KEY = "pca-state"
 PCA_STATE_FILE_KEY = "pca-file"
 SCALED_DATA_FILE_KEY = "scaled-data-file"
+RANDOM_SEED_STATE_KEY = "random-seed"
+
+
+def get_partition_id(context: Context) -> int:
+    """Resolve logical client partition ID from node_config or environment without global caching."""
+    if "partition-id" in context.node_config:
+        return int(context.node_config["partition-id"])
+    if "partition_id" in context.node_config:
+        return int(context.node_config["partition_id"])
+    if "FEDPCA_PARTITION_ID" in os.environ:
+        return int(os.environ["FEDPCA_PARTITION_ID"])
+    return 0
+
+
+def get_data_dir(context: Context) -> str:
+    """Resolve local dataset directory or file path from node_config, environment, or run_config."""
+    for key in ("data-dir", "data_dir"):
+        if key in context.node_config and str(context.node_config[key]).strip():
+            return str(context.node_config[key]).strip()
+    if os.environ.get("FEDPCA_DATA_DIR"):
+        return os.environ["FEDPCA_DATA_DIR"].strip()
+    return str(context.run_config.get("data-dir", "./data"))
+
+
+def get_data_file(context: Context) -> Optional[str]:
+    """Resolve optional explicit dataset filename or path from node_config or environment."""
+    for key in ("data-file", "data_file"):
+        if key in context.node_config and str(context.node_config[key]).strip():
+            return str(context.node_config[key]).strip()
+    if os.environ.get("FEDPCA_DATA_FILE"):
+        return os.environ["FEDPCA_DATA_FILE"].strip()
+    return None
+
+
+def get_output_dir(context: Context) -> str:
+    """Resolve local base output directory from node_config, environment, or run_config."""
+    for key in ("output-dir", "output_dir"):
+        if key in context.node_config and str(context.node_config[key]).strip():
+            return str(context.node_config[key]).strip()
+    if os.environ.get("FEDPCA_OUTPUT_DIR"):
+        return os.environ["FEDPCA_OUTPUT_DIR"].strip()
+    return str(context.run_config.get("output-dir", "./FedPCA/output_dir"))
+
 
 def init_pca(
     partition_id: int,
@@ -32,7 +75,9 @@ def init_pca(
     data_dir: str,
     output_dir: str,
     log_transform: bool = True,
+    data_file: Optional[str] = None,
 ) -> FCFederatedPCA:
+    """Initialize FCFederatedPCA instance, configure client output directory, and load local dataset."""
     pca = FCFederatedPCA(
         k=k,
         n_iter=n_iter,
@@ -47,9 +92,16 @@ def init_pca(
         f"{pca.output_dir}"
     )
 
-    print(f"Loading dataset for client {partition_id} from {data_dir}")
+    print(
+        f"Loading dataset for client {partition_id} from "
+        f"data_dir={data_dir!r}, data_file={data_file!r}"
+    )
 
-    pca.df, pca.tabdata = load_dataset(partition_id, data_dir=data_dir)
+    pca.df, pca.tabdata = load_dataset(
+        partition_id,
+        data_dir=data_dir,
+        data_file=data_file,
+    )
     print("dataset loaded")
     print(f"df shape: {pca.df.shape}")
     print(f"TabData shape: {pca.tabdata.data.shape}")
@@ -82,9 +134,9 @@ def init_pca(
 
 def _state_paths(context: Context) -> tuple[Path, Path]:
     """Return node- and run-specific local state paths."""
-    partition_id = int(context.node_config["partition-id"])
+    partition_id = get_partition_id(context)
     state_dir = (
-        Path(str(context.run_config["output-dir"]))
+        Path(get_output_dir(context))
         / ".client_state"
         / f"run_{context.run_id}"
         / f"client_{partition_id}"
@@ -103,7 +155,9 @@ def save_pca_state(
     pca_file, scaled_file = _state_paths(context)
 
     if persist_scaled:
-        np.save(scaled_file, np.asarray(pca.tabdata.scaled))
+        temp_scaled_file = scaled_file.with_name(f"{scaled_file.stem}.tmp.npy")
+        np.save(temp_scaled_file, np.asarray(pca.tabdata.scaled))
+        os.replace(temp_scaled_file, scaled_file)
     elif not scaled_file.exists():
         raise RuntimeError(
             f"Scaled-data state file is missing: {scaled_file}"
@@ -119,12 +173,16 @@ def save_pca_state(
     finally:
         pca.tabdata.scaled = scaled
 
-    context.state[PCA_STATE_KEY] = ConfigRecord(
-        {
-            PCA_STATE_FILE_KEY: str(pca_file),
-            SCALED_DATA_FILE_KEY: str(scaled_file),
-        }
-    )
+    state_record: dict[str, Any] = {
+        PCA_STATE_FILE_KEY: str(pca_file),
+        SCALED_DATA_FILE_KEY: str(scaled_file),
+    }
+    if "SVDS_RANDOM_STATE" in os.environ:
+        state_record[RANDOM_SEED_STATE_KEY] = str(os.environ["SVDS_RANDOM_STATE"])
+    elif PCA_STATE_KEY in context.state and RANDOM_SEED_STATE_KEY in context.state[PCA_STATE_KEY]:
+        state_record[RANDOM_SEED_STATE_KEY] = str(context.state[PCA_STATE_KEY][RANDOM_SEED_STATE_KEY])
+
+    context.state[PCA_STATE_KEY] = ConfigRecord(state_record)
 
 
 def load_pca_state(context: Context) -> FCFederatedPCA:
@@ -138,6 +196,8 @@ def load_pca_state(context: Context) -> FCFederatedPCA:
     state_config = context.state[PCA_STATE_KEY]
     pca_file = Path(str(state_config[PCA_STATE_FILE_KEY]))
     scaled_file = Path(str(state_config[SCALED_DATA_FILE_KEY]))
+    if RANDOM_SEED_STATE_KEY in state_config and str(state_config[RANDOM_SEED_STATE_KEY]):
+        os.environ["SVDS_RANDOM_STATE"] = str(state_config[RANDOM_SEED_STATE_KEY])
 
     if not pca_file.is_file() or not scaled_file.is_file():
         raise RuntimeError(
@@ -164,7 +224,7 @@ def config_reply(msg: Message, context: Context):
     """Factory returning a reply callable with _stage, _partition_id, and automatic SecAgg masking."""
     incoming_cfg = decode_complex_config(msg.content.get("config", {}))
     stage = incoming_cfg.get("_stage")
-    partition_id = int(context.node_config["partition-id"])
+    partition_id = get_partition_id(context)
 
     def reply(
         arrays: Optional[dict] = None,
@@ -211,14 +271,15 @@ def secagg_handler(msg: Message, context: Context) -> Message:
 def query(msg: Message, context: Context):
     """ Client receives the initial message from the Server App; Starting the Client App """
 
-    partition_id = int(context.node_config["partition-id"])
+    partition_id = get_partition_id(context)
     config = decode_complex_config(msg.content.get("config", {}))
     stage = config.get("_stage")
     reply = config_reply(msg, context)
 
     if stage == "check_row_names":
-        data_dir = str(context.run_config["data-dir"])
-        output_dir = str(context.run_config["output-dir"])
+        data_dir = get_data_dir(context)
+        data_file = get_data_file(context)
+        output_dir = get_output_dir(context)
         log_transform_flag = bool(config.get("log_transform", True))
         random_seed = int(config.get("random_seed", 42))
         os.environ["SVDS_RANDOM_STATE"] = str(random_seed)
@@ -231,6 +292,7 @@ def query(msg: Message, context: Context):
             data_dir=data_dir,
             output_dir=output_dir,
             log_transform=log_transform_flag,
+            data_file=data_file,
         )
     else:
         pca = load_pca_state(context)
