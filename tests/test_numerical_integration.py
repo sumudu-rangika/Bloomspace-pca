@@ -67,5 +67,54 @@ class PreprocessingTests(unittest.TestCase):
             c.read_input_files(SimpleNamespace(scaled=np.array([[-1., 2.]])))
 
 
+class FinalizationTests(unittest.TestCase):
+    def test_distributed_normalization(self):
+        FC, AG = numerical_classes()
+        rng = np.random.default_rng(42)
+        raw = rng.normal(size=(23, 3))
+        clients = []
+        for local in np.array_split(raw, 4):
+            c = FC(k=3, n_iter=2)
+            c.pca = SimpleNamespace(G=local.copy())
+            clients.append(c)
+        agg = AG(k=3, n_iter=2)
+        for column in range(3):
+            if column:
+                conorms = sum(c.calculate_local_vector_conorms(column)['LOCAL_CONORMS']
+                              for c in clients)
+                for c in clients:
+                    c.orthogonalise_current(conorms, column)
+            norm = np.sqrt(sum(c.compute_local_eigenvector_norm(column)[
+                'LOCAL_EIGENVECTOR_NORM'][0] for c in clients))
+            for c in clients:
+                c.normalise_current_vector(norm, column)
+        g = np.vstack([c.pca.G for c in clients])
+        np.testing.assert_allclose(g.T @ g, np.eye(3), atol=1e-14)
+
+    def test_ritz_and_score_identity(self):
+        FC, AG = numerical_classes()
+        rng = np.random.default_rng(42)
+        a = rng.normal(size=(40, 23))
+        h, s, _ = la.svd(a, full_matrices=False)
+        h = h[:, :3]
+        clients = []
+        for local in np.array_split(a, 4, axis=1):
+            c = FC(k=3, n_iter=2)
+            c.tabdata = SimpleNamespace(scaled=local)
+            c.pca = SimpleNamespace()
+            clients.append(c)
+        gram = sum(c.compute_local_ritz_gram(h) for c in clients)
+        rotation, values = AG(k=3, n_iter=2).compute_ritz_rotation(gram)
+        results = [c.apply_ritz_rotation(rotation, values) for c in clients]
+        np.testing.assert_allclose(values, s[:3], rtol=1e-12)
+        np.testing.assert_allclose(sum(r['LOCAL_G_GRAM'] for r in results),
+                                   np.eye(3), atol=1e-13)
+        np.testing.assert_allclose(sum(r['H_LOCAL'] for r in results),
+                                   clients[0].pca.H * values, atol=1e-12)
+        for c in clients:
+            _, error = c.compute_pc_scores()
+            self.assertLess(error, 1e-12)
+
+
 if __name__ == '__main__':
     unittest.main()

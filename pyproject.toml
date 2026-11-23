@@ -36,6 +36,12 @@ n-iter = 5
 random-seed = 42
 log-transform = false
 
+# Individual sample scores remain local unless explicitly requested.
+share-pc-scores = false
+pc-score-tolerance = 1e-10
+g-orthonormality-tolerance = 1e-8
+svd-residual-tolerance = 1e-3
+
 secagg-mode = "basic" # "basic" or "off"
 
 secagg-clipping-range-mean = 500.0

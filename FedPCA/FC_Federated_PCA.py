@@ -10,18 +10,17 @@ from .params import INPUT_DIR, OUTPUT_DIR
 #from .COParams import COParams
 import time
 import scipy.linalg as la
-from . import shared_functions as sh
 import shutil
 from scipy.sparse import linalg as lsa
-from .utils import get_svds_seed, data_print
+from .utils import data_print
 
 class FCFederatedPCA:
-    def __init__(self, k=None, n_iter=None, log_transform=True):
+    def __init__(self, k=None, n_iter=None, log_transform=True, random_seed=None):
+        self.log_transform = log_transform
         self.step = 0
         self.tabdata = None
         self.df = None
         self.pca = None
-        self.log_transform = log_transform
         self.config_available = False
         self.out = None
         self.send_data = False
@@ -40,6 +39,9 @@ class FCFederatedPCA:
         self.start_time = time.monotonic()
         self.n_iter = n_iter
         self.k = k
+        self.random_seed = (
+            None if random_seed is None else int(random_seed)
+        )
 
         self.means = None
         self.std = None
@@ -50,6 +52,7 @@ class FCFederatedPCA:
         self.output_dir = None
         
         self.all_global_eigenvector_norms = []
+        self.ritz_scores = None
 
         #self.input_dir = "input_dir"
         #os.makedirs(self.input_dir, exist_ok=True)
@@ -76,12 +79,24 @@ class FCFederatedPCA:
          os.makedirs(self.output_dir, exist_ok=True)
 
          self.projection_file = os.path.join(self.output_dir, "projections.csv")
+         self.pc_scores_file = os.path.join(self.output_dir, "pc_scores.csv")
+         self.pooled_pc_scores_file = os.path.join(
+             self.output_dir,
+             "pooled_pc_scores.csv",
+         )
          self.left_eigenvector_file = os.path.join(self.output_dir, "left_eigenvector.csv")
          self.right_eigenvector_file = os.path.join(self.output_dir, "right_eigenvector.csv")
          self.eigenvalue_file = os.path.join(self.output_dir, "eigenvalue.csv")
+         self.singular_values_file = os.path.join(
+             self.output_dir,
+             "singular_values.csv",
+         )
          self.scaled_data_file = os.path.join(self.output_dir, "scaled_data.csv")
          self.log_file = os.path.join(self.output_dir, "run.log")
-         self.explained_variance_file = os.path.join(self.output_dir, "explained_variance_file.csv")
+         self.explained_variance_file = os.path.join(
+             self.output_dir,
+             "explained_variance.csv",
+         )
          self.means_file = os.path.join(self.output_dir, "means_file.csv")
          self.stds_file = os.path.join(self.output_dir, "stds_file.csv") 
 
@@ -299,6 +314,24 @@ class FCFederatedPCA:
             pd.DataFrame(self.std).to_csv(self.stds_file, sep=str(self.output_delimiter))
         self.pca.to_csv(self.left_eigenvector_file, self.right_eigenvector_file, self.eigenvalue_file, sep=self.output_delimiter)
 
+        singular_values = np.asarray(
+            self.pca.S,
+            dtype=np.float64,
+        ).reshape(-1)
+        pd.DataFrame(
+            {
+                "component": [
+                    f"PC{index}"
+                    for index in range(1, singular_values.size + 1)
+                ],
+                "singular_value": singular_values,
+            }
+        ).to_csv(
+            self.singular_values_file,
+            sep=str(self.output_delimiter),
+            index=False,
+        )
+
     def save_logs(self):
         with open(self.log_file, 'w') as handle:
             handle.write('iterations:\t'+str(self.iteration_counter)+'\n')
@@ -357,39 +390,180 @@ class FCFederatedPCA:
         self.computation_done = True
         self.send_data = False
 
-    def compute_projections(self):
-        self.pca.projections = np.dot(self.tabdata.scaled, self.pca.G)
-        print(self.pca.projections.shape)
-        #if self.subsample:
-        #    cov = np.cov(self.pca.projections.T)
-        #    print(cov.shape)
-        #    mean = np.nanmean(self.pca.projections, axis=0)
-        #    print(mean.shape)
-        #    fake_data = np.random.multivariate_normal(mean = mean, cov = cov, size=self.pca.projections.shape[0])
-        #   print(fake_data.shape)
-        #   self.out = {COParams.PROJECTIONS.n: fake_data}
-        #else:
-        #    self.out = {COParams.PROJECTIONS.n: self.pca.projections}
+    def compute_local_ritz_gram(self, h_basis):
+        """Return this site's contribution to the projected covariance."""
+        h_basis = np.asarray(h_basis, dtype=np.float64)
+        expected_shape = (self.tabdata.scaled.shape[0], self.k)
+        if h_basis.shape != expected_shape:
+            raise ValueError(
+                "Invalid final H basis shape: "
+                f"{h_basis.shape}; expected {expected_shape}"
+            )
+        if not np.all(np.isfinite(h_basis)):
+            raise ValueError("Final H basis contains non-finite values")
 
-        print("scaled:", self.tabdata.scaled.shape)
-        print("G:", self.pca.G.shape)
-        print("projection:", self.pca.projections.shape)
-        return self.pca.projections
-    
+        self.pca.H = h_basis
+        self.ritz_scores = self.tabdata.scaled.T @ h_basis
+        return self.ritz_scores.T @ self.ritz_scores
 
-    def save_projections(self, incoming=None):
-        # Save local clear text projections
-        self.pca.save_projections(self.projection_file, sep=str(self.output_delimiter))
-        # save global sampled projections
+    def apply_ritz_rotation(self, rotation, singular_values):
+        """Create mutually consistent final H, G, and singular values."""
+        if self.ritz_scores is None:
+            raise RuntimeError(
+                "Rayleigh-Ritz scores are missing; compute the local Gram first"
+            )
 
-        if incoming is not None:
-            #self.pca.projections = incoming[COParams.PROJECTIONS.n]
-            self.pca.projections = incoming
-            self.pca.save_projections(self.projection_file+'.all', sep=str(self.output_delimiter))
+        rotation = np.asarray(rotation, dtype=np.float64)
+        singular_values = np.asarray(
+            singular_values,
+            dtype=np.float64,
+        ).reshape(-1)
+        expected_shape = (self.k, self.k)
+        if rotation.shape != expected_shape:
+            raise ValueError(
+                f"Invalid Rayleigh-Ritz rotation shape: {rotation.shape}; "
+                f"expected {expected_shape}"
+            )
+        if singular_values.size != self.k:
+            raise ValueError(
+                f"Expected {self.k} refined singular values, "
+                f"received {singular_values.size}"
+            )
+        if (
+            not np.all(np.isfinite(rotation))
+            or not np.all(np.isfinite(singular_values))
+            or np.any(singular_values <= 0.0)
+        ):
+            raise ValueError("Invalid Rayleigh-Ritz rotation or singular values")
 
-    def save_explained_variance(self):
-        varex = sh.variance_explained(eigenvalues=self.pca.S, variances=self.variances)
-        pd.DataFrame(varex).to_csv(self.explained_variance_file, sep=str(self.output_delimiter))
+        final_h = self.pca.H @ rotation
+        final_scores = self.ritz_scores @ rotation
+        final_g = final_scores / singular_values.reshape(1, -1)
+
+        self.pca.H = final_h
+        self.pca.G = final_g
+        self.pca.S = singular_values
+        self.pca.projections = final_scores
+        self.ritz_scores = None
+
+        h_local = self.tabdata.scaled @ final_g
+        return {
+            "H_LOCAL": h_local,
+            "LOCAL_G_GRAM": final_g.T @ final_g,
+        }
+
+
+    def compute_pc_scores(self):
+        """Compute local sample scores and compare both SVD identities."""
+        if self.pca.H is None or self.pca.G is None or self.pca.S is None:
+            raise RuntimeError("H, G, and singular values must be available")
+
+        scores_from_h = self.tabdata.scaled.T @ self.pca.H
+        scores_from_g = self.pca.G * np.asarray(
+            self.pca.S,
+            dtype=np.float64,
+        ).reshape(1, -1)
+
+        denominator = max(
+            float(np.linalg.norm(scores_from_h)),
+            np.finfo(np.float64).eps,
+        )
+        relative_error = float(
+            np.linalg.norm(scores_from_h - scores_from_g)
+            / denominator
+        )
+        if not np.isfinite(relative_error):
+            raise ValueError("PC-score consistency error is not finite")
+
+        self.pca.projections = scores_from_h
+        print(
+            "Local PC scores: "
+            f"shape={scores_from_h.shape}, "
+            f"G*Sigma agreement error={relative_error:.6e}"
+        )
+        return scores_from_h, relative_error
+
+    def save_local_pc_scores(self):
+        """Save this site's sample-level scores with local sample IDs."""
+        scores = np.asarray(self.pca.projections, dtype=np.float64)
+        sample_ids = np.asarray(self.tabdata.columns, dtype=str)
+        if scores.shape[0] != sample_ids.size:
+            raise ValueError(
+                "PC-score rows do not match the number of local samples: "
+                f"{scores.shape[0]} vs {sample_ids.size}"
+            )
+
+        columns = [f"PC{index}" for index in range(1, scores.shape[1] + 1)]
+        frame = pd.DataFrame(scores, index=sample_ids, columns=columns)
+        frame.index.name = "sample_id"
+        frame.to_csv(
+            self.pc_scores_file,
+            sep=str(self.output_delimiter),
+        )
+        # Backward-compatible filename; its contents are now genuine scores.
+        frame.to_csv(
+            self.projection_file,
+            sep=str(self.output_delimiter),
+        )
+
+    def save_pooled_pc_scores(self, scores, sample_ids):
+        """Save explicitly shared scores from all sites."""
+        scores = np.asarray(scores, dtype=np.float64)
+        sample_ids = np.asarray(sample_ids, dtype=str)
+        if scores.ndim != 2 or scores.shape[0] != sample_ids.size:
+            raise ValueError(
+                "Pooled score rows and sample IDs are inconsistent: "
+                f"{scores.shape} vs {sample_ids.size} IDs"
+            )
+
+        columns = [f"PC{index}" for index in range(1, scores.shape[1] + 1)]
+        frame = pd.DataFrame(scores, index=sample_ids, columns=columns)
+        frame.index.name = "sample_id"
+        frame.to_csv(
+            self.pooled_pc_scores_file,
+            sep=str(self.output_delimiter),
+        )
+        # Backward-compatible filename for workflows that expect it.
+        frame.to_csv(
+            self.projection_file + ".all",
+            sep=str(self.output_delimiter),
+        )
+
+    def save_explained_variance(self, total_samples, total_sum_squares):
+        """Save covariance eigenvalues and global explained-variance ratios."""
+        total_samples = int(total_samples)
+        total_sum_squares = float(total_sum_squares)
+        if total_samples <= 1 or total_sum_squares <= 0.0:
+            raise ValueError(
+                "Invalid global totals for explained variance: "
+                f"n={total_samples}, sum_squares={total_sum_squares}"
+            )
+
+        singular_values = np.asarray(
+            self.pca.S,
+            dtype=np.float64,
+        ).reshape(-1)
+        covariance_eigenvalues = singular_values**2 / (total_samples - 1)
+        explained_ratio = singular_values**2 / total_sum_squares
+
+        pd.DataFrame(
+            {
+                "component": [
+                    f"PC{index}"
+                    for index in range(1, singular_values.size + 1)
+                ],
+                "singular_value": singular_values,
+                "covariance_eigenvalue": covariance_eigenvalues,
+                "explained_variance_ratio": explained_ratio,
+                "cumulative_explained_variance_ratio": np.cumsum(
+                    explained_ratio
+                ),
+            }
+        ).to_csv(
+            self.explained_variance_file,
+            sep=str(self.output_delimiter),
+            index=False,
+        )
 
     def init_federated_qr(self):
         self.orthonormalisation_done = False
@@ -450,7 +624,7 @@ class FCFederatedPCA:
     def init_reduced(self):
         H_stack = np.concatenate(self.pca.H_list, axis=1)
         tempo_k = (H_stack.shape[1] - 1)
-        H, S, G = lsa.svds(H_stack, k=tempo_k, rng=get_svds_seed())
+        H, S, G = lsa.svds(H_stack, k=tempo_k, rng=self.random_seed)
         H = np.flip(H, axis=1).T
         self.pca.reduced = np.dot(H, self.tabdata.scaled)
         self.pca.reduced_covariance = np.dot(self.pca.reduced, self.pca.reduced.T)

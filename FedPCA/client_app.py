@@ -29,6 +29,7 @@ def init_pca(
     partition_id: int,
     k: int,
     n_iter: int,
+    random_seed: int,
     data_dir: str,
     output_dir: str,
     log_transform: bool = True,
@@ -36,6 +37,7 @@ def init_pca(
     pca = FCFederatedPCA(
         k=k,
         n_iter=n_iter,
+        random_seed=random_seed,
         log_transform=log_transform,
     )
 
@@ -219,22 +221,17 @@ def query(msg: Message, context: Context):
     if stage == "check_row_names":
         data_dir = str(context.run_config["data-dir"])
         output_dir = str(context.run_config["output-dir"])
-        log_transform_flag = bool(config.get("log_transform", True))
-        random_seed = int(config.get("random_seed", 42))
-        os.environ["SVDS_RANDOM_STATE"] = str(random_seed)
-        np.random.seed(random_seed)
-
         pca = init_pca(
             partition_id,
             int(config["k"]),
             int(config["n_iter"]),
+            int(config["random_seed"]),
             data_dir=data_dir,
             output_dir=output_dir,
-            log_transform=log_transform_flag,
+            log_transform=bool(config.get("log_transform", True)),
         )
     else:
         pca = load_pca_state(context)
-
 
     #-------------------------------------------------------
     # // Preprocessing - read input files & collect metadata
@@ -416,40 +413,76 @@ def query(msg: Message, context: Context):
                 "LOCAL_G_GRAM": local_g_gram,
             }
         )
+
+    #------------------------------------------------------------
+    # // Build the small projected covariance for Rayleigh-Ritz
+    #------------------------------------------------------------
+    elif stage == "compute_ritz_gram":
+        h_basis = msg.content["arrays"]["H_GLOBAL"].numpy()
+        local_ritz_gram = pca.compute_local_ritz_gram(h_basis)
+
+        save_pca_state(context, pca)
+        return reply(arrays={"LOCAL_RITZ_GRAM": local_ritz_gram})
+
+    #----------------------------------------------------------
+    # // Rotate and finalize mutually consistent H, G, and S
+    #----------------------------------------------------------
+    elif stage == "apply_ritz_rotation":
+        rotation = msg.content["arrays"]["RITZ_ROTATION"].numpy()
+        singular_values = msg.content["arrays"]["SINGULAR_VALUES"].numpy()
+        result = pca.apply_ritz_rotation(rotation, singular_values)
+
+        save_pca_state(context, pca)
+        return reply(
+            arrays={
+                "H_LOCAL": result["H_LOCAL"],
+                "LOCAL_G_GRAM": result["LOCAL_G_GRAM"],
+            }
+        )
     
     #-----------------------
     # // compute projections
     #----------------------- 
     elif stage == "get_h_and_compute_projections":
         global_H_matrix = msg.content["arrays"]["H_GLOBAL"].numpy()
+        total_sum_squares = float(
+            msg.content["arrays"]["TOTAL_SUM_SQUARES"].numpy().reshape(-1)[0]
+        )
+        total_samples = int(msg.content["config"]["TOTAL_SAMPLES"])
+        share_pc_scores = bool(msg.content["config"]["SHARE_PC_SCORES"])
         pca.save_h(global_H_matrix)
-        projections = pca.compute_projections()
+        pc_scores, score_error = pca.compute_pc_scores()
+
+        pca.save_local_pc_scores()
+        pca.save_explained_variance(total_samples, total_sum_squares)
+        pca.save_pca()
+        pca.save_scaled_data()
 
         save_pca_state(context, pca)
-        return reply(arrays={"PROJECTIONS": projections}, mask=False)
+        metrics = {"PC_SCORE_RELATIVE_ERROR": score_error}
+        if share_pc_scores:
+            return reply(
+                arrays={"PC_SCORES": pc_scores},
+                metrics=metrics,
+                config={
+                    "SAMPLE_IDS": [
+                        str(sample_id)
+                        for sample_id in pca.tabdata.columns
+                    ]
+                },
+                mask=False,
+            )
+
+        metrics["FINISHED"] = 1.0
+        return reply(metrics=metrics, mask=False)
 
     #---------------------
     # // share projections 
     #---------------------
-    elif stage == "share_projections":
-        final = msg.content["arrays"]["PROJECTIONS"].numpy()
-
-        #save local projections
-        pca.save_projections(final)
-
-        #save global projections
-        #pca.pca.projections = final
-        #pca.pca.save_projections(
-        #pca.projection_file + ".all",
-        #sep=str(pca.output_delimiter)
-        #)
-
-        #save remaining pca results
-        #pca.save_explained_variance()
-        pca.save_pca()
-        pca.save_scaled_data()
-        pca.save_logs()
-        # pca.copy_input_to_output()
+    elif stage == "share_pc_scores":
+        pooled_scores = msg.content["arrays"]["PC_SCORES"].numpy()
+        sample_ids = msg.content["config"]["SAMPLE_IDS"]
+        pca.save_pooled_pc_scores(pooled_scores, sample_ids)
 
         #tell server that this client finished
         save_pca_state(context, pca)

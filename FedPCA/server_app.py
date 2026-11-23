@@ -30,10 +30,18 @@ class RunConfig(pydantic.BaseModel):
     )
 
     expected_clients: int = pydantic.Field(ge=2)
-    num_components: int
+    num_components: int = pydantic.Field(gt=0)
     n_iter: int = pydantic.Field(gt=0)
     random_seed: int
     log_transform: bool = True
+    share_pc_scores: bool = False
+    pc_score_tolerance: float = pydantic.Field(default=1e-10, gt=0.0)
+    g_orthonormality_tolerance: float = pydantic.Field(
+        default=1e-8,
+        gt=0.0,
+    )
+    svd_residual_tolerance: float = pydantic.Field(default=1e-3, gt=0.0)
+
     # centering_tolerance: float
     # h_orthonormality_tolerance: float
 
@@ -69,7 +77,11 @@ def main(grid: Grid, context: Context) -> None:
     aggregate = SecureSum(broadcast, mode=rc.secagg_mode)
     print(f"[server] secure aggregation: mode={rc.secagg_mode!r}")
 
-    aggregator = AggregatorFCFederatedPCA(k=k, n_iter=rc.n_iter)
+    aggregator = AggregatorFCFederatedPCA(
+        k=k,
+        n_iter=rc.n_iter,
+        random_seed=rc.random_seed,
+    )
 
     #------------------------------------------------------------------------
     # // STEP 1: Feature validation (every site must share the same features)
@@ -80,8 +92,8 @@ def main(grid: Grid, context: Context) -> None:
         config={
             "k": k,
             "n_iter": rc.n_iter,
-            "log_transform": rc.log_transform,
             "random_seed": rc.random_seed,
+            "log_transform": rc.log_transform,
         },
     )
 
@@ -136,6 +148,16 @@ def main(grid: Grid, context: Context) -> None:
         clipping_range=rc.secagg_clipping_range_var,
     )
     aggregate_results = aggregator.compute_std(sqrs_sums)
+    total_sum_squares = float(
+        np.asarray(
+            aggregate_results.pop("TOTAL_SUM_SQUARES"),
+            dtype=np.float64,
+        ).reshape(-1)[0]
+    )
+    if not np.isfinite(total_sum_squares) or total_sum_squares <= 0.0:
+        raise RuntimeError(
+            f"Invalid global total sum of squares: {total_sum_squares}"
+        )
 
     #----------------------------------------------------------------------------
     # // STEP 4: Broadcast aggregate sum_of_sqrs to all clients for apply scaling
@@ -180,8 +202,8 @@ def main(grid: Grid, context: Context) -> None:
     #------------------------------------------------------------------------------
     print("Server initializes a random global H matrix .....")
 
-    np.random.seed(rc.random_seed)
-    H_global = np.random.randn(n_features, k).astype(np.float64)
+    rng = np.random.default_rng(rc.random_seed)
+    H_global = rng.standard_normal((n_features, k))
     
     print(type(H_global))
     print("Initial H:", H_global.shape)
@@ -306,50 +328,161 @@ def main(grid: Grid, context: Context) -> None:
         "Global G orthonormality error: "
         f"{g_orthonormality_error:.6e}"
     )
-    if not np.allclose(
-        global_g_gram,
-        expected_identity,
-        rtol=1e-10,
-        atol=1e-10,
-    ):
+    if g_orthonormality_error > rc.g_orthonormality_tolerance:
         raise RuntimeError(
             "Distributed Gram-Schmidt failed: "
-            f"||sum_s(G_s.T @ G_s) - I||={g_orthonormality_error:.6e}"
+            f"||sum_s(G_s.T @ G_s) - I||={g_orthonormality_error:.6e}, "
+            f"tolerance={rc.g_orthonormality_tolerance:.6e}"
         )
 
     #------------------------------------------------
     # // STEP 8: Perform aggregate local h and finish
     #------------------------------------------------
     global_H_matrix = aggregator.aggregate_h2([final_stats["H_LOCAL"]])
+
+    # ------------------------------------------------------------------
+    # Final Rayleigh-Ritz refinement in the orthonormal H subspace.
+    # Each client keeps Z_s = A_s.T @ H locally and contributes only the
+    # small k-by-k matrix Z_s.T @ Z_s to the secure sum.
+    # ------------------------------------------------------------------
+    global_ritz_gram = aggregate(
+        "pca::compute_ritz_gram",
+        arrays={"H_GLOBAL": global_H_matrix},
+        clipping_range=rc.secagg_clipping_range_redcov,
+    )
+    if isinstance(global_ritz_gram, dict):
+        raise RuntimeError(
+            "Rayleigh-Ritz aggregation must return one k-by-k matrix"
+        )
+
+    ritz_rotation, refined_singular_values = (
+        aggregator.compute_ritz_rotation(global_ritz_gram)
+    )
+    global_H_matrix = global_H_matrix @ ritz_rotation
+    print(
+        "Rayleigh-Ritz singular values: "
+        f"{refined_singular_values}"
+    )
+
+    refined_stats = aggregate(
+        "pca::apply_ritz_rotation",
+        arrays={
+            "RITZ_ROTATION": ritz_rotation,
+            "SINGULAR_VALUES": refined_singular_values,
+        },
+        clipping_range=rc.secagg_clipping_range_power,
+    )
+    if not isinstance(refined_stats, dict):
+        raise RuntimeError(
+            "Rayleigh-Ritz finalization must return H_LOCAL and LOCAL_G_GRAM"
+        )
+
+    refined_g_gram = np.asarray(
+        refined_stats["LOCAL_G_GRAM"],
+        dtype=np.float64,
+    )
+    refined_g_error = float(
+        np.linalg.norm(refined_g_gram - expected_identity)
+    )
+    print(
+        "Refined global G orthonormality error: "
+        f"{refined_g_error:.6e}"
+    )
+    if refined_g_error > rc.g_orthonormality_tolerance:
+        raise RuntimeError(
+            "Rayleigh-Ritz G normalization failed: "
+            f"||sum_s(G_s.T @ G_s) - I||={refined_g_error:.6e}, "
+            f"tolerance={rc.g_orthonormality_tolerance:.6e}"
+        )
+
+    reconstructed_h = np.asarray(
+        refined_stats["H_LOCAL"],
+        dtype=np.float64,
+    )
+    target_h = global_H_matrix * refined_singular_values.reshape(1, -1)
+    residual_denominator = max(
+        float(np.linalg.norm(target_h)),
+        np.finfo(np.float64).eps,
+    )
+    svd_residual = float(
+        np.linalg.norm(reconstructed_h - target_h)
+        / residual_denominator
+    )
+    print(
+        "Final relative SVD residual ||A G - H Sigma|| / ||H Sigma||: "
+        f"{svd_residual:.6e}"
+    )
+    if svd_residual > rc.svd_residual_tolerance:
+        raise RuntimeError(
+            "Randomized SVD subspace has not sufficiently converged: "
+            f"residual={svd_residual:.6e}, "
+            f"tolerance={rc.svd_residual_tolerance:.6e}"
+        )
             
     replies = broadcast.send(
         "pca::get_h_and_compute_projections",
-        arrays={"H_GLOBAL": global_H_matrix},
+        arrays={
+            "H_GLOBAL": global_H_matrix,
+            "TOTAL_SUM_SQUARES": np.asarray(
+                [total_sum_squares],
+                dtype=np.float64,
+            ),
+        },
+        config={
+            "TOTAL_SAMPLES": int(total_samples),
+            "SHARE_PC_SCORES": rc.share_pc_scores,
+        },
     )
 
-    projections_list = []
+    score_errors = []
     for reply in replies:
-        projections = reply.content["arrays"]["PROJECTIONS"].numpy()
-        #print("Received LOCAL_ORTHOGONALISE:", local_eigenvector_norm.shape)
-        projections_list.append(projections)
-        print("projections_list length:", len(projections_list))
-    data_print(projections_list)
-     
-    #-------------------------------------
-    # // STEP 9: Perform share projections
-    #-------------------------------------
-    final = aggregator.redistribute_projections(projections_list)
-            
-    replies = broadcast.send(
-        "pca::share_projections",
-        arrays={"PROJECTIONS": final["PROJECTIONS"]},
+        if "metrics" not in reply.content:
+            raise RuntimeError("Client did not return PC-score validation metrics")
+        score_errors.append(
+            float(reply.content["metrics"]["PC_SCORE_RELATIVE_ERROR"])
+        )
+
+    maximum_score_error = max(score_errors)
+    print(
+        "Maximum local PC-score consistency error: "
+        f"{maximum_score_error:.6e}"
     )
-    
-    print("NUMBER OF REPLIES:", len(replies))
-    for i, reply in enumerate(replies):
-        print(f"REPLY {i}:")
-        data_print(reply)
-        data_print("CONTENT:", reply.content)
+    if maximum_score_error > rc.pc_score_tolerance:
+        raise RuntimeError(
+            "Final singular triplets are not sufficiently converged: "
+            f"maximum local score error={maximum_score_error:.6e}, "
+            f"tolerance={rc.pc_score_tolerance:.6e}"
+        )
+
+    if rc.share_pc_scores:
+        score_list = []
+        pooled_sample_ids: list[str] = []
+        for reply in replies:
+            score_list.append(
+                reply.content["arrays"]["PC_SCORES"].numpy()
+            )
+            pooled_sample_ids.extend(
+                str(sample_id)
+                for sample_id in reply.content["config"]["SAMPLE_IDS"]
+            )
+
+        if len(set(pooled_sample_ids)) != len(pooled_sample_ids):
+            raise RuntimeError(
+                "Sample IDs must be unique when pooling PC scores"
+            )
+
+        final = aggregator.pool_pc_scores(score_list)
+        print(
+            "Explicitly sharing pooled PC scores: "
+            f"shape={final['PC_SCORES'].shape}"
+        )
+        replies = broadcast.send(
+            "pca::share_pc_scores",
+            arrays={"PC_SCORES": final["PC_SCORES"]},
+            config={"SAMPLE_IDS": pooled_sample_ids},
+        )
+    else:
+        print("Local PC scores remain at their originating clients")
     
     finished_clients = 0
     for reply in replies:
@@ -358,11 +491,11 @@ def main(grid: Grid, context: Context) -> None:
                 finished_clients +=1
     
     if finished_clients == rc.expected_clients:
-       stage = "terminal"
-       print("COMPLETED")
+        stage = "terminal"
+        print("COMPLETED")
     else:
-        print(
-            f"ERROR: {finished_clients}/{rc.expected_clients} "
+        raise RuntimeError(
+            f"Only {finished_clients}/{rc.expected_clients} "
             "clients reported FINISHED"
     )
 
@@ -448,4 +581,4 @@ def validate_feature_alignment(
     print(
         f"Feature alignment validated: {n_features} identical ordered features"
     )
-    return n_features 
+    return n_features
