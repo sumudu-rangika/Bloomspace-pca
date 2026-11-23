@@ -230,6 +230,7 @@ def query(msg: Message, context: Context):
             output_dir=output_dir,
             log_transform=bool(config.get("log_transform", True)),
         )
+        pca.experimental_block_krylov = bool(config.get("experimental_block_krylov", False))
     else:
         pca = load_pca_state(context)
 
@@ -329,7 +330,7 @@ def query(msg: Message, context: Context):
         result = pca.update_h(H_global, stage)
 
         save_pca_state(context, pca)
-        return reply(arrays={"REDUCED_COV": result})
+        return reply(arrays={"REDUCED_COV": result}, metadata=pca.basis_diagnostics)
 
     #--------------------------------------------------------------------------------
     # // Compute local g and compute local eigenvector norm (start of Gram Algorithm)

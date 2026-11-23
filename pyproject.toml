@@ -35,6 +35,8 @@ num-components = 10
 n-iter = 5
 random-seed = 42
 log-transform = false
+# Opt-in solver; false keeps the standard history-SVD projection path.
+experimental-block-krylov = false
 
 # Individual sample scores remain local unless explicitly requested.
 share-pc-scores = false

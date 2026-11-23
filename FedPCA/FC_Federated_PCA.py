@@ -622,10 +622,43 @@ class FCFederatedPCA:
         return self.out
         
     def init_reduced(self):
+        from .basis_diagnostics import matrix_hash
+        from .rank_basis import rank_aware_projection
         H_stack = np.concatenate(self.pca.H_list, axis=1)
-        tempo_k = (H_stack.shape[1] - 1)
-        H, S, G = lsa.svds(H_stack, k=tempo_k, rng=self.random_seed)
-        H = np.flip(H, axis=1).T
+        if getattr(self, "experimental_block_krylov", False):
+            H, S, cutoff = rank_aware_projection(H_stack, self.k)
+        else:
+            # Preserve the standard history-SVD path; no retain-all experiment.
+            width = H_stack.shape[1] - 1
+            if not 1 <= width < min(H_stack.shape):
+                raise ValueError("Standard history SVD requires 1 <= width-1 < min(H_stack.shape)")
+            H, S, _ = lsa.svds(H_stack, k=width, rng=self.random_seed)
+            H = np.flip(H, axis=1).T
+            cutoff = np.finfo(np.float64).eps * max(H_stack.shape) * float(np.max(S))
+        if getattr(self, "experimental_block_krylov", False):
+            history_error = np.linalg.norm(
+                H_stack.T @ H_stack - np.eye(H_stack.shape[1])
+            )
+            if not np.isfinite(history_error) or history_error > 1e-8:
+                raise RuntimeError(f"Krylov history is not orthonormal: {history_error:.6e}")
+            if H.shape[0] != H_stack.shape[1]:
+                raise RuntimeError("Krylov history unexpectedly lost rank at reduction")
+            print(f"KRYLOV HISTORY: width={H_stack.shape[1]}, "
+                  f"orthonormality_error={history_error:.6e}", flush=True)
+        tempo_k = H.shape[0]
+        self.basis_diagnostics = {
+            'stack_hash': matrix_hash(H_stack),
+            'basis_hash': matrix_hash(H),
+            'stack_rows': int(H_stack.shape[0]),
+            'stack_cols': int(H_stack.shape[1]),
+            'basis_rows': int(H.shape[0]),
+        }
+        largest = float(np.max(S))
+        smallest = float(np.min(S))
+        print('PROJECTION BASIS (returned spectrum): '
+              f'max={largest:.6e}, min={smallest:.6e}, '
+              f'retained={tempo_k}/{len(S)}, '
+              f'cutoff={cutoff:.6e}', flush=True)
         self.pca.reduced = np.dot(H, self.tabdata.scaled)
         self.pca.reduced_covariance = np.dot(self.pca.reduced, self.pca.reduced.T)
         print("tempo_k:", tempo_k)

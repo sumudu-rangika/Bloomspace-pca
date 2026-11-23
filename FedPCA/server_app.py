@@ -34,6 +34,7 @@ class RunConfig(pydantic.BaseModel):
     n_iter: int = pydantic.Field(gt=0)
     random_seed: int
     log_transform: bool = True
+    experimental_block_krylov: bool = False
     share_pc_scores: bool = False
     pc_score_tolerance: float = pydantic.Field(default=1e-10, gt=0.0)
     g_orthonormality_tolerance: float = pydantic.Field(
@@ -82,6 +83,10 @@ def main(grid: Grid, context: Context) -> None:
         n_iter=rc.n_iter,
         random_seed=rc.random_seed,
     )
+    if rc.experimental_block_krylov:
+        from .block_krylov import ReorthogonalizedHistory
+        aggregator.krylov_history = ReorthogonalizedHistory(k)
+    print(f"EXPERIMENTAL BLOCK KRYLOV: {rc.experimental_block_krylov}", flush=True)
 
     #------------------------------------------------------------------------
     # // STEP 1: Feature validation (every site must share the same features)
@@ -94,6 +99,7 @@ def main(grid: Grid, context: Context) -> None:
             "n_iter": rc.n_iter,
             "random_seed": rc.random_seed,
             "log_transform": rc.log_transform,
+            "experimental_block_krylov": rc.experimental_block_krylov,
         },
     )
 

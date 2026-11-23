@@ -229,7 +229,10 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
             global_HI_matrix += m
             #global_HI_matrix += m[COParams.H_LOCAL.n]
         print('H matrices added up')
-        global_HI_matrix = self._canonical_qr(global_HI_matrix)
+        if getattr(self, "krylov_history", None) is not None:
+            global_HI_matrix = self.krylov_history.append_product(global_HI_matrix)
+        else:
+            global_HI_matrix = self._canonical_qr(global_HI_matrix)
 
         print("///////////////////////", self.iteration_counter)
         # The previous H matrix is stored in the global variable
@@ -320,6 +323,9 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         print("self.k:", self.k)
         print("type(self.k):", type(self.k))
         print("global_cov.shape:", global_cov.shape)
+        if getattr(self, "krylov_history", None) is not None:
+            from .rank_basis import leading_covariance_vectors
+            return leading_covariance_vectors(global_cov, self.k)
         if not 1 <= self.k <= global_cov.shape[0]:
             raise ValueError("Reduced covariance dimension is below requested k")
         if self.k == global_cov.shape[0]:

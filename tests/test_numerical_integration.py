@@ -68,6 +68,30 @@ class PreprocessingTests(unittest.TestCase):
 
 
 class FinalizationTests(unittest.TestCase):
+    def test_standard_projection_is_not_full_basis_experiment(self):
+        FC, _ = numerical_classes()
+        c = FC(k=2, n_iter=3, random_seed=42)
+        rng = np.random.default_rng(1)
+        stack = rng.normal(size=(30, 6))
+        local = rng.normal(size=(30, 7))
+        c.tabdata = SimpleNamespace(scaled=local)
+        c.pca = SimpleNamespace(H_list=list(np.split(stack, 3, axis=1)))
+        c.experimental_block_krylov = False
+        c.init_reduced()
+        h, _, _ = lsa.svds(stack, k=5, rng=42)
+        expected = h[:, ::-1].T @ local
+        np.testing.assert_allclose(c.pca.reduced, expected, atol=1e-13)
+        self.assertEqual(c.pca.reduced.shape, (5, 7))
+
+    def test_reduced_dimension_equal_k(self):
+        _, AG = numerical_classes()
+        agg = AG(k=3, n_iter=2)
+        agg.total_samples = 5
+        u = agg.aggregate_randomized([np.diag([1., 9., 4.])])
+        self.assertEqual(agg.k, 3)
+        self.assertEqual(u.shape, (3, 3))
+        np.testing.assert_allclose(np.abs(u[:, 0]), [0, 1, 0])
+
     def test_distributed_normalization(self):
         FC, AG = numerical_classes()
         rng = np.random.default_rng(42)

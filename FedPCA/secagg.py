@@ -146,6 +146,10 @@ class SecureSum:
 
         replies = self.broadcast.send(action, config=config, arrays=arrays)
 
+        if action == 'pca::reduced':
+            from .basis_diagnostics import validate_basis_replies
+            validate_basis_replies(replies)
+
         values = defaultdict(list)
         for r in replies:
             for k, v in r.content.get("arrays", {}).items():
