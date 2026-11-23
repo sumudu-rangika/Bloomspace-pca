@@ -94,6 +94,20 @@ def mask_arrays(
 
     clip = float(incoming_cfg[SECAGG_CLIPING_RANGE])
 
+    # Reject invalid inputs rather than silently clipping a numerical update.
+    if not np.isfinite(clip) or clip <= 0:
+        raise ValueError("Invalid secure aggregation clipping range")
+    for name, value in arrays.items():
+        value = np.asarray(value)
+        if not np.isfinite(value).all():
+            raise ValueError(
+                f"Nonfinite secure input: stage={incoming_cfg.get('_stage')}, array={name}"
+            )
+        if np.any(value < -clip) or np.any(value > clip):
+            raise ValueError(
+                f"Clipping would occur: stage={incoming_cfg.get('_stage')}, array={name}"
+            )
+
     masked = {
         k: client_collect(context.state, context.node_id, np.asarray(v), clip, pubkeys)
         for k, v in arrays.items()
