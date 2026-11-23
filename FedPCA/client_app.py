@@ -263,11 +263,15 @@ def query(msg: Message, context: Context):
     # // Preprocessing - compute mean for each feature across samples 
     #----------------------------------------------------------------
     elif stage == "compute_means":
-        local_sums = pca.compute_sums()
-	
-        #"col_count": col_count,
+        local_stats = pca.compute_sums()
+
         save_pca_state(context, pca)
-        return reply(arrays={"local_sums": local_sums})
+        return reply(
+            arrays={
+                "LOCAL_SUMS": local_stats["LOCAL_SUMS"],
+                "VALID_COUNTS": local_stats["VALID_COUNTS"],
+            }
+        )
     
     #-----------------------------------------------------------------------
     # // Preprocessing - compute sum of sqrs for each feature across samples
