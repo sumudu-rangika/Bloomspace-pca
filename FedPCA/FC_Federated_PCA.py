@@ -13,8 +13,8 @@ import time
 import scipy.linalg as la
 from . import shared_functions as sh
 import shutil
-from scipy.sparse import linalg as lsa
-from .utils import get_svds_seed, data_print
+from sklearn.utils.extmath import svd_flip
+from .utils import data_print
 
 class FCFederatedPCA:
     def __init__(self, k=None, n_iter=None, log_transform=True):
@@ -399,10 +399,18 @@ class FCFederatedPCA:
         return self.out
         
     def init_reduced(self):
+        """Project local scaled data onto a sign-canonical orthonormal basis of H_list.
+
+        Uses exact thin SVD with deterministic sign canonicalization (`svd_flip`)
+        so that all distributed sites agree on the column signs of H regardless
+        of CPU architecture, BLAS thread count, or Python/SciPy build.
+        """
         H_stack = np.concatenate(self.pca.H_list, axis=1)
-        tempo_k = (H_stack.shape[1] - 1)
-        H, S, G = lsa.svds(H_stack, k=tempo_k, rng=get_svds_seed())
-        H = np.flip(H, axis=1).T
+        tempo_k = max(1, min(H_stack.shape[0], H_stack.shape[1]) - 1)
+        H, _, _ = np.linalg.svd(H_stack, full_matrices=False)
+        H = H[:, :tempo_k].copy()
+        H, _ = svd_flip(H, None, u_based_decision=True)
+        H = H.T
         self.pca.reduced = np.dot(H, self.tabdata.scaled)
         self.pca.reduced_covariance = np.dot(self.pca.reduced, self.pca.reduced.T)
         print("tempo_k:", tempo_k)

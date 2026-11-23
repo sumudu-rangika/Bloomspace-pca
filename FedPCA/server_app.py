@@ -147,6 +147,7 @@ def main(grid: Grid, context: Context) -> None:
     #------------------------------------------------------------------------------
     print("Server initializes a random global H matrix .....")
 
+    os.environ["SVDS_RANDOM_STATE"] = str(rc.random_seed)
     np.random.seed(rc.random_seed)
     H_global = np.random.randn(n_features, k).astype(np.float64)
     

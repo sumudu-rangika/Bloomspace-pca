@@ -1,0 +1,33 @@
+# Deployment configuration profiles for Bloomspace-PCA.
+# Select a profile with `--profile <name>` (e.g. `local` or `goe_pilot`) in scripts/*.sh.
+
+default_profile = "local"
+
+[profiles.local]
+description = "Local test deployment (SuperLink and SuperNodes on localhost)"
+superlink_fleet_address = "127.0.0.1:9092"
+superlink_control_address = "127.0.0.1:9093"
+fleet_bind_host = "127.0.0.1"
+fleet_bind_port = 9092
+control_bind_host = "127.0.0.1"
+control_bind_port = 9093
+root_certificates = "certificates/ca.crt"
+server_certfile = "certificates/server.crt"
+server_keyfile = "certificates/server.key"
+insecure = false
+
+[profiles.goe_pilot]
+description = "GoE pilot deployment (central SuperLink hosted on goe)"
+superlink_fleet_address = "194.210.121.88:9092"
+superlink_lan_address = "192.168.1.210:9092"
+superlink_control_address = "127.0.0.1:9093"
+fleet_bind_host = "0.0.0.0"
+fleet_bind_port = 9092
+control_bind_host = "127.0.0.1"
+control_bind_port = 9093
+root_certificates = "certificates/goe-ca.crt"
+server_certfile = "certificates/server.crt"
+server_keyfile = "certificates/server.key"
+ssh_tunnel_host = "goe"
+ssh_tunnel_local_port = 19092
+insecure = false

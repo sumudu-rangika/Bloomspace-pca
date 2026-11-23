@@ -423,11 +423,47 @@ def test_check_network_script_diagnostics(tmp_path: Path) -> None:
     payload_waiting = json.loads(res_waiting.stdout)
     assert payload_waiting["overall_status"] == "WAITING_FOR_SUPERLINK"
 
-    # 2. Missing dataset -> NOT_READY (exits 1)
+    # 2. Missing dataset -> NOT_READY (exits 1) and plain-text checklist formatting
+    res_missing_text = subprocess.run(
+        [
+            str(REPO_ROOT / ".venv" / "bin" / "python"),
+            str(REPO_ROOT / "scripts" / "check_network.py"),
+            "--profile",
+            "local",
+            "--superlink",
+            f"127.0.0.1:{closed_port}",
+            "--partition-id",
+            "0",
+            "--data-dir",
+            str(data_dir),
+            "--data-file",
+            "missing.tsv.gz",
+            "--output-dir",
+            str(out_dir),
+            "--root-certificates",
+            str(cert_dir / "ca.crt"),
+            "--port",
+            str(node_port),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+    )
+    assert res_missing_text.returncode == 1
+    assert "WHAT THIS SITE HAS:" in res_missing_text.stdout
+    assert "READINESS CHECKLIST" in res_missing_text.stdout
+    assert "[x]" in res_missing_text.stdout
+    assert "[ ] Genotype dataset file" in res_missing_text.stdout
+    assert "Required:" in res_missing_text.stdout
+    assert "Found:" in res_missing_text.stdout
+    assert "HOW TO PROGRESS:" in res_missing_text.stdout
+
     res_missing = subprocess.run(
         [
             str(REPO_ROOT / ".venv" / "bin" / "python"),
             str(REPO_ROOT / "scripts" / "check_network.py"),
+            "--profile",
+            "local",
             "--superlink",
             f"127.0.0.1:{closed_port}",
             "--partition-id",
@@ -451,6 +487,7 @@ def test_check_network_script_diagnostics(tmp_path: Path) -> None:
     assert res_missing.returncode == 1
     payload_missing = json.loads(res_missing.stdout)
     assert payload_missing["overall_status"] == "NOT_READY"
+    assert payload_missing["profile"] == "local"
 
     # 3. Live TLS listener -> READY (exits 0)
     tls_port = _get_free_port()
@@ -514,3 +551,144 @@ def test_check_network_script_diagnostics(tmp_path: Path) -> None:
         stop_event.set()
         raw_srv.close()
         srv_thread.join(timeout=2)
+
+
+def test_run_supernode_resolves_relative_paths_to_absolute(tmp_path: Path) -> None:
+    """Verify scripts/run_supernode.sh canonicalizes relative data/output/cert paths before invoking flower-supernode."""
+    rel_data = tmp_path / "rel_data"
+    rel_out = tmp_path / "rel_out"
+    rel_data.mkdir()
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    capture_file = tmp_path / "captured_args.txt"
+
+    # Stub flower-supernode that records CLI arguments instead of starting a daemon
+    stub = fake_bin / "flower-supernode"
+    stub.write_text(
+        f"#!/bin/bash\nprintf '%s\\n' \"$@\" > {capture_file}\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    # Create a temporary copy of run_supernode.sh pointing its PATH at fake_bin ahead of .venv/bin
+    wrapper = tmp_path / "invoke_supernode.sh"
+    script_text = (REPO_ROOT / "scripts" / "run_supernode.sh").read_text(encoding="utf-8")
+    script_text = script_text.replace(
+        'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"',
+        f'SCRIPT_DIR="{REPO_ROOT}"',
+    ).replace(
+        'export PATH="$SCRIPT_DIR/.venv/bin:$PATH"',
+        f'export PATH="{fake_bin}:$SCRIPT_DIR/.venv/bin:$PATH"',
+    )
+    wrapper.write_text(script_text, encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    subprocess.run(
+        [
+            str(wrapper),
+            "--profile",
+            "local",
+            "--partition-id",
+            "1",
+            "--data-dir",
+            "./rel_data",
+            "--data-file",
+            "cohort.tsv.gz",
+            "--output-dir",
+            "./rel_out",
+            "--insecure",
+        ],
+        check=True,
+        cwd=tmp_path,
+    )
+
+    captured = capture_file.read_text(encoding="utf-8")
+    assert f'data-dir="{rel_data.resolve()}"' in captured
+    assert f'output-dir="{rel_out.resolve()}"' in captured
+    assert 'data-file="cohort.tsv.gz"' in captured
+
+
+def test_deployment_config_profiles_load_without_hardcoded_ips() -> None:
+    """Verify config/deployments.toml defines both local and goe_pilot profiles and loads cleanly."""
+    res_local = subprocess.run(
+        [
+            str(REPO_ROOT / ".venv" / "bin" / "python"),
+            str(REPO_ROOT / "scripts" / "deployment_config.py"),
+            "--profile",
+            "local",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=REPO_ROOT,
+    )
+    assert "DEPLOY_PROFILE: local" in res_local.stdout
+    assert "DEPLOY_FLEET_ADDRESS: 127.0.0.1:9092" in res_local.stdout
+
+    res_goe = subprocess.run(
+        [
+            str(REPO_ROOT / ".venv" / "bin" / "python"),
+            str(REPO_ROOT / "scripts" / "deployment_config.py"),
+            "--profile",
+            "goe_pilot",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=REPO_ROOT,
+    )
+    assert "DEPLOY_PROFILE: goe_pilot" in res_goe.stdout
+    assert "DEPLOY_ROOT_CERTIFICATES:" in res_goe.stdout
+    assert "goe-ca.crt" in res_goe.stdout
+
+    res_goe_lan = subprocess.run(
+        [
+            str(REPO_ROOT / ".venv" / "bin" / "python"),
+            str(REPO_ROOT / "scripts" / "deployment_config.py"),
+            "--profile",
+            "goe_pilot",
+            "--use-lan",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=REPO_ROOT,
+    )
+    assert "DEPLOY_FLEET_ADDRESS: 192.168.1.210:9092" in res_goe_lan.stdout
+
+
+def test_init_reduced_invariant_to_svd_sign_flips(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify init_reduced produces identical reduced_covariance despite cross-machine SVD sign flips."""
+    from types import SimpleNamespace
+    from FedPCA.FC_Federated_PCA import FCFederatedPCA
+
+    rng = np.random.default_rng(123)
+    n_features, n_samples, k, n_iter = 200, 15, 4, 3
+    h_list = [np.linalg.qr(rng.standard_normal((n_features, k)))[0] for _ in range(n_iter)]
+    scaled = rng.standard_normal((n_features, n_samples))
+
+    def _make_site() -> FCFederatedPCA:
+        site = FCFederatedPCA(k=k, n_iter=n_iter, log_transform=False)
+        site.pca = SimpleNamespace(H_list=[h.copy() for h in h_list])
+        site.tabdata = SimpleNamespace(scaled=scaled.copy())
+        return site
+
+    # Site A runs standard np.linalg.svd
+    site_a = _make_site()
+    cov_a = site_a.init_reduced()
+
+    # Site B simulates another CPU/BLAS returning arbitrary opposite signs on half the columns
+    orig_svd = np.linalg.svd
+    flip_signs = np.array([1.0 if i % 2 == 0 else -1.0 for i in range(k * n_iter)])
+
+    def _flipped_svd(a, full_matrices=False, **kwargs):
+        u, s, vt = orig_svd(a, full_matrices=full_matrices, **kwargs)
+        return u * flip_signs[np.newaxis, : u.shape[1]], s, vt * flip_signs[: vt.shape[0], np.newaxis]
+
+    monkeypatch.setattr(np.linalg, "svd", _flipped_svd)
+    site_b = _make_site()
+    cov_b = site_b.init_reduced()
+
+    assert cov_a.shape == (k * n_iter - 1, k * n_iter - 1)
+    assert np.allclose(site_a.pca.reduced, site_b.pca.reduced, atol=1e-12)
+    assert np.allclose(cov_a, cov_b, atol=1e-12)

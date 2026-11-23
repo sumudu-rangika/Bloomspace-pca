@@ -1,14 +1,40 @@
 #!/bin/bash
-# Submit a Federated PCA run to a running Flower SuperLink (local or remote machine)
+# Submit a Federated PCA run to a running Flower SuperLink driven by config/deployments.toml profiles
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$SCRIPT_DIR/.venv/bin:$PATH"
 export FLWR_DISABLE_RUNTIME_DEPENDENCY_INSTALLATION=1
 
-SUPERLINK_CONTROL="${SUPERLINK_CONTROL:-127.0.0.1:9093}"
-ROOT_CERTIFICATES="${ROOT_CERTIFICATES:-$SCRIPT_DIR/certificates/ca.crt}"
-FORCE_INSECURE=false
+CONFIG_FILE="${DEPLOY_CONFIG:-$SCRIPT_DIR/config/deployments.toml}"
+PROFILE="${DEPLOY_PROFILE:-}"
+
+# First pass: extract --config / --profile before applying profile defaults
+ORIG_ARGS=("$@")
+i=0
+while [ $i -lt ${#ORIG_ARGS[@]} ]; do
+  case "${ORIG_ARGS[$i]}" in
+    --config)
+      CONFIG_FILE="${ORIG_ARGS[$((i+1))]}"
+      i=$((i+2))
+      ;;
+    --profile)
+      PROFILE="${ORIG_ARGS[$((i+1))]}"
+      i=$((i+2))
+      ;;
+    *)
+      i=$((i+1))
+      ;;
+  esac
+done
+
+PROFILE_CMD=(python3 "$SCRIPT_DIR/scripts/deployment_config.py" --config "$CONFIG_FILE" --shell)
+[ -n "$PROFILE" ] && PROFILE_CMD+=(--profile "$PROFILE")
+eval "$("${PROFILE_CMD[@]}")"
+
+SUPERLINK_CONTROL="${SUPERLINK_CONTROL:-$DEPLOY_CONTROL_ADDRESS}"
+ROOT_CERTIFICATES="${ROOT_CERTIFICATES:-$DEPLOY_ROOT_CERTIFICATES}"
+FORCE_INSECURE="$DEPLOY_INSECURE"
 STREAM_FLAG="--stream"
 
 EXPECTED_CLIENTS="${EXPECTED_CLIENTS:-}"
@@ -23,6 +49,9 @@ EXTRA_RUN_CONFIGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --config|--profile)
+      shift 2
+      ;;
     --superlink|--control-address)
       SUPERLINK_CONTROL="$2"
       shift 2
@@ -96,7 +125,7 @@ address = "${SUPERLINK_CONTROL}"
 insecure = true
 EOF
 else
-  ROOT_CERT_ABS="$(cd "$(dirname "$ROOT_CERTIFICATES")" && pwd)/$(basename "$ROOT_CERTIFICATES")"
+  ROOT_CERT_ABS="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$ROOT_CERTIFICATES")"
   SEC_STATUS="SECURE (TLS Enabled with $ROOT_CERT_ABS)"
   cat > "$FLWR_HOME/config.toml" <<EOF
 [superlink]
@@ -121,6 +150,7 @@ RUN_CONFIG_ARGS+=("${EXTRA_RUN_CONFIGS[@]}")
 
 echo "============================================="
 echo "Submitting Federated PCA Run to SuperLink"
+echo "  Profile:      ${DEPLOY_PROFILE} (${CONFIG_FILE})"
 echo "  Control API:  ${SUPERLINK_CONTROL}"
 echo "  Security:     ${SEC_STATUS}"
 [ ${#RUN_CONFIG_ARGS[@]} -gt 0 ] && echo "  Overrides:    ${RUN_CONFIG_ARGS[*]}"
