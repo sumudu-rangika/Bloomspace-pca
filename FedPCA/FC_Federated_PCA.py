@@ -4,7 +4,6 @@ from .TabData import TabData
 import pandas as pd
 import traceback
 import numpy as np
-import copy
 from .algo_params import QR
 from .SVD import SVD
 from .params import INPUT_DIR, OUTPUT_DIR
@@ -307,42 +306,56 @@ class FCFederatedPCA:
         self.out = {"FINISHED": True}
 
     def orthogonalise_current(self, global_conorms, current_vector):
-        print('starting orthogonalise_current')
-        #self.global_conorms = incoming[COParams.GLOBAL_CONORMS.n]
-        self.global_conorms = global_conorms
-        # update every cell individually
-       
-        for gp in range(len(self.global_conorms)):
-            for row in range(self.pca.G.shape[0]):
-                self.pca.G[row, current_vector] = self.pca.G[row, current_vector] - \
-                                                      self.pca.G[row, gp] * self.global_conorms[gp]
-        print('ending orthogonalise_current')
+        """Remove projections onto the already-normalized global columns."""
+        if self.pca.G is None:
+            raise RuntimeError("G has not been initialized")
 
+        current_vector = int(current_vector)
+        conorms = np.asarray(global_conorms, dtype=np.float64).reshape(-1)
+        expected = current_vector
+        if conorms.size != expected:
+            raise ValueError(
+                f"Expected {expected} Gram-Schmidt coefficients for column "
+                f"{current_vector}, received {conorms.size}"
+            )
 
-    def normalise_orthogonalised_matrix(self, global_eigenvector_norm):
-        print('Normalising')
-        # get the last eigenvector norm
-        self.all_global_eigenvector_norms.append(global_eigenvector_norm)
+        if current_vector > 0:
+            self.pca.G[:, current_vector] -= (
+                self.pca.G[:, :current_vector] @ conorms
+            )
 
-        # divide all elements through the respective vector norm.
-        print(self.pca.G.shape)
-        print(len(self.all_global_eigenvector_norms))
-        for col in range(self.pca.G.shape[1]):
-            for row in range(self.pca.G.shape[0]):
-                self.pca.G[row, col] = self.pca.G[row, col] / self.all_global_eigenvector_norms[col]
+    def normalise_current_vector(self, global_eigenvector_norm, current_vector):
+        """Normalize one distributed column using its aggregated L2 norm."""
+        if self.pca.G is None:
+            raise RuntimeError("G has not been initialized")
 
-        # reset eigenvector norms
-        # Store current eigenvalue guess
-        self.pca.S = copy.deepcopy(self.all_global_eigenvector_norms)
+        current_vector = int(current_vector)
+        norm = float(np.asarray(global_eigenvector_norm).reshape(-1)[0])
+        if not np.isfinite(norm) or norm <= np.finfo(np.float64).eps:
+            raise ValueError(
+                f"Cannot normalize G column {current_vector}: norm={norm}"
+            )
 
+        self.pca.G[:, current_vector] /= norm
 
-        #self.current_vector = 1
+    def finalise_orthonormalised_matrix(self, singular_values):
+        """Store exactly one singular-value estimate for each normalized column."""
+        values = np.asarray(singular_values, dtype=np.float64).reshape(-1)
+        if self.pca.G is None:
+            raise RuntimeError("G has not been initialized")
+        if values.size != self.pca.G.shape[1]:
+            raise ValueError(
+                f"Expected {self.pca.G.shape[1]} singular values, "
+                f"received {values.size}"
+            )
+        if not np.all(np.isfinite(values)) or np.any(values <= 0.0):
+            raise ValueError("Singular values must be finite and positive")
+
+        self.pca.S = values
         self.all_global_eigenvector_norms = []
-        self.orthonormalisation_done = False
+        self.orthonormalisation_done = True
         self.computation_done = True
         self.send_data = False
-        print('End normalising')
-
 
     def compute_projections(self):
         self.pca.projections = np.dot(self.tabdata.scaled, self.pca.G)
@@ -394,38 +407,44 @@ class FCFederatedPCA:
         self.init_federated_qr()
 
 
-    def calculate_local_vector_conorms(self, global_eigenvector_norm, current_vector):
-        vector_conorms = []
-        if current_vector == 0:
-            self.all_global_eigenvector_norms = [global_eigenvector_norm]
-        else:
-            if len(self.all_global_eigenvector_norms) == current_vector:
-                self.all_global_eigenvector_norms.append(global_eigenvector_norm)
-            else:
-                self.all_global_eigenvector_norms[current_vector - 1] = global_eigenvector_norm
-         
-        for cvi in range(current_vector):
-            denom = self.all_global_eigenvector_norms[cvi] ** 2
-            if denom == 0:
-                denom = 1e-12
-            vector_conorms.append(np.dot(self.pca.G[:, cvi], self.pca.G[:, current_vector]) / denom)
-        self.local_vector_conorms = vector_conorms
-        local_conorms = [float(a) for a in self.local_vector_conorms]
+    def calculate_local_vector_conorms(self, current_vector):
+        """Return this client's contributions to Q.T @ g_current."""
+        if self.pca.G is None:
+            raise RuntimeError("G has not been initialized")
+
+        current_vector = int(current_vector)
+        if current_vector <= 0 or current_vector >= self.pca.G.shape[1]:
+            raise ValueError(
+                f"Current vector must be in [1, {self.pca.G.shape[1] - 1}], "
+                f"received {current_vector}"
+            )
+
+        local_conorms = (
+            self.pca.G[:, :current_vector].T
+            @ self.pca.G[:, current_vector]
+        ).astype(np.float64, copy=False)
+        self.local_vector_conorms = local_conorms
         self.out = {"LOCAL_CONORMS": local_conorms}
         return self.out
 
     def compute_local_eigenvector_norm(self, current_vector):
-        print('starting eigenvector norms')
-        # not the euclidean norm, because the square root needs to be calculated
-        # at the aggregator
+        """Return this client's contribution to the squared global norm."""
+        if self.pca.G is None:
+            raise RuntimeError("G has not been initialized")
 
-        self.local_eigenvector_norm = np.dot(self.pca.G[:, current_vector],
-                                  self.pca.G[:, current_vector])
-        print(self.k)
-        #if self.current_vector >= self.k:
-        #    self.orthonormalisation_done = True
-        self.out = {"LOCAL_EIGENVECTOR_NORM": float(self.local_eigenvector_norm)}
-        #self.out = {"LOCAL_EIGENVECTOR_NORM": float(self.local_eigenvector_norm), "ORTHONORMALISATION_DONE": self.orthonormalisation_done}
+        current_vector = int(current_vector)
+        self.local_eigenvector_norm = float(
+            np.dot(
+                self.pca.G[:, current_vector],
+                self.pca.G[:, current_vector],
+            )
+        )
+        self.out = {
+            "LOCAL_EIGENVECTOR_NORM": np.asarray(
+                [self.local_eigenvector_norm],
+                dtype=np.float64,
+            )
+        }
         return self.out
         
     def init_reduced(self):

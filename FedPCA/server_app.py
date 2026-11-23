@@ -224,68 +224,103 @@ def main(grid: Grid, context: Context) -> None:
     # // STEP 7: Starts Gram-Schmidt Algorithm 
     #-----------------------------------------
     
-    #----------------------------------------
-    # // Perform aggregarte eigenvector norms
-    #----------------------------------------  
-    #current_vector = 0
-    current_vector = 0
+    # Project the reduced left singular vectors back into each client's
+    # sample space. The clients return their contributions to ||g_0||^2.
     norm_sum = aggregate(
         "pca::compute_final_h",
         arrays={"U_GLOBAL": u_global},
-        config={"CURRENT_VECTOR": current_vector},
+        config={"CURRENT_VECTOR": 0},
         clipping_range=rc.secagg_clipping_range_gram_schmidt,
     )
-    global_eigenvector_norm, orthonormalisation_done = aggregator.aggregate_eigenvector_norms([norm_sum])
-    
-    while not orthonormalisation_done:
-        stage = "pca::compute_local_conorm"
-        print("Processing vector:", current_vector)
-        
-        #------------------------------------
-        # // Perform aggregarte local_conorms 
-        #------------------------------------
-        conorm_sum = aggregate(
-            stage,
-            arrays={"GLOBAL_EIGENVECTOR_NORM": global_eigenvector_norm},
+
+    singular_values: list[float] = []
+    for current_vector in range(k):
+        global_norm, _ = aggregator.aggregate_eigenvector_norms([norm_sum])
+        singular_values.append(global_norm)
+        print(
+            f"Gram-Schmidt column {current_vector + 1}/{k}: "
+            f"global norm={global_norm:.12g}"
+        )
+
+        # Every client divides its local block by the same global norm.
+        broadcast.send(
+            "pca::normalise_g_column",
+            arrays={
+                "GLOBAL_EIGENVECTOR_NORM": np.asarray(
+                    [global_norm],
+                    dtype=np.float64,
+                )
+            },
             config={"CURRENT_VECTOR": current_vector},
+        )
+
+        next_vector = current_vector + 1
+        if next_vector >= k:
+            break
+
+        # Sum Q_s.T @ g_s across clients, subtract the resulting global
+        # projection locally, and aggregate the next squared norm.
+        conorm_sum = aggregate(
+            "pca::compute_local_conorm",
+            config={"CURRENT_VECTOR": next_vector},
             clipping_range=rc.secagg_clipping_range_gram_schmidt,
         )
         global_conorms = aggregator.aggregate_conorms([conorm_sum])
-        #current_vector = current_vector + 1
-        
-        # // Send global_conorms to all clients and wait for all client responses
         norm_sum = aggregate(
             "pca::compute_local_norm",
             arrays={"GLOBAL_CONORMS": global_conorms},
-            config={"CURRENT_VECTOR": current_vector},
+            config={"CURRENT_VECTOR": next_vector},
             clipping_range=rc.secagg_clipping_range_gram_schmidt,
         )
-        #---------------------------------
-        # // Perform aggregate local norms
-        #--------------------------------- 
-        global_eigenvector_norm, orthonormalisation_done = aggregator.aggregate_eigenvector_norms([norm_sum])
 
-        current_vector += 1
+    if len(singular_values) != k:
+        raise RuntimeError(
+            f"Expected {k} singular values, obtained {len(singular_values)}"
+        )
 
-        print("Next current_vector:", current_vector)
-        if current_vector >= k:
-            orthonormalisation_done = True
-            print("All eigenvectors processed.")
-            print("current_vector:", current_vector, "k:", k)
-        else:
-            orthonormalisation_done = False
-            print("More eigenvectors remain.")
-
-    stage = "pca::normalise_g_upgate_h"
-    h_sum = aggregate(
-        "pca::normalise_g_upgate_h",
-        arrays={"GLOBAL_EIGENVECTOR_NORM": global_eigenvector_norm},
+    final_stats = aggregate(
+        "pca::finalise_g_update_h",
+        arrays={
+            "SINGULAR_VALUES": np.asarray(
+                singular_values,
+                dtype=np.float64,
+            )
+        },
         clipping_range=rc.secagg_clipping_range_power,
     )
+
+    if not isinstance(final_stats, dict):
+        raise RuntimeError(
+            "Final Gram-Schmidt aggregation must return H_LOCAL and LOCAL_G_GRAM"
+        )
+
+    global_g_gram = np.asarray(
+        final_stats["LOCAL_G_GRAM"],
+        dtype=np.float64,
+    )
+    expected_identity = np.eye(k, dtype=np.float64)
+    g_orthonormality_error = float(
+        np.linalg.norm(global_g_gram - expected_identity)
+    )
+    print(
+        "Global G orthonormality error: "
+        f"{g_orthonormality_error:.6e}"
+    )
+    if not np.allclose(
+        global_g_gram,
+        expected_identity,
+        rtol=1e-10,
+        atol=1e-10,
+    ):
+        raise RuntimeError(
+            "Distributed Gram-Schmidt failed: "
+            f"||sum_s(G_s.T @ G_s) - I||={g_orthonormality_error:.6e}"
+        )
+
     #------------------------------------------------
     # // STEP 8: Perform aggregate local h and finish
     #------------------------------------------------
-    global_H_matrix = aggregator.aggregate_h2([h_sum])
+    global_H_matrix = aggregator.aggregate_h2([final_stats["H_LOCAL"]])
             
     replies = broadcast.send(
         "pca::get_h_and_compute_projections",

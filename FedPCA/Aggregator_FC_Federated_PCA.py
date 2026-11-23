@@ -262,35 +262,47 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         return u
 
     def aggregate_eigenvector_norms(self, local_eigenvector_norm_list):
-        data_print(local_eigenvector_norm_list)
-        eigenvector_norm = 0
-        for v in local_eigenvector_norm_list:
-            eigenvector_norm = eigenvector_norm + v
-        eigenvector_norm = np.sqrt(eigenvector_norm)
-        # increment the vector index after sending back the norm
-        #if self.current_vector >= self.k:
-        #    self.orthonormalisation_done = True
-        self.out = {"GLOBAL_EIGENVECTOR_NORM": eigenvector_norm, "ORTHONORMALISATION_DONE": self.orthonormalisation_done}
+        norm_squared = float(
+            np.sum(
+                [
+                    np.asarray(value, dtype=np.float64).sum()
+                    for value in local_eigenvector_norm_list
+                ]
+            )
+        )
+        if not np.isfinite(norm_squared) or norm_squared <= np.finfo(np.float64).eps:
+            raise ValueError(
+                "Cannot normalize a zero or non-finite distributed vector: "
+                f"squared norm={norm_squared}"
+            )
+
+        eigenvector_norm = float(np.sqrt(norm_squared))
+        self.out = {
+            "GLOBAL_EIGENVECTOR_NORM": eigenvector_norm,
+            "ORTHONORMALISATION_DONE": self.orthonormalisation_done,
+        }
         self.computation_done = True
         self.send_data = True
-        #return True
         return (
-                eigenvector_norm,
-                self.orthonormalisation_done
+            eigenvector_norm,
+            self.orthonormalisation_done,
         )
 
 
     
     def aggregate_conorms(self, local_conorms_list):
-        print('aggregating co norms')
-        data_print(local_conorms_list)
-        if self.use_smpc:
-            #conorms = np.array(incoming[0][COParams.LOCAL_CONORMS.n])
-            conorms = np.array(local_conorms_list[0], dtype=np.float64)
-        else:
-            conorms = np.zeros(len(local_conorms_list[0]))
-            for n in local_conorms_list:
-                conorms = np.sum([conorms, n], axis=0)
+        if not local_conorms_list:
+            raise ValueError("No local Gram-Schmidt coefficients were received")
+
+        arrays = [
+            np.asarray(value, dtype=np.float64).reshape(-1)
+            for value in local_conorms_list
+        ]
+        expected_shape = arrays[0].shape
+        if any(array.shape != expected_shape for array in arrays):
+            raise ValueError("Clients returned inconsistent conorm shapes")
+
+        conorms = np.sum(arrays, axis=0)
         self.out = {"GLOBAL_CONORMS": conorms}
         self.computation_done = True
         self.send_data = True

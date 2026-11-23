@@ -356,13 +356,9 @@ def query(msg: Message, context: Context):
     # // compute local conorm
     #------------------------ 
     elif stage == "compute_local_conorm":
-        global_eigenvector_norm = msg.content["arrays"]["GLOBAL_EIGENVECTOR_NORM"].numpy()
-        #orthonormalisation_done = (msg.content["config"]["ORTHONORMALISATION_DONE"])
         current_vector = msg.content["config"]["CURRENT_VECTOR"]
-        print("STEP 8: received GLOBAL_EIGENVECTOR_NORM")
 
-        local_conorms = pca.calculate_local_vector_conorms(global_eigenvector_norm, current_vector)
-        print("STEP 9: compute local_conorms finished")
+        local_conorms = pca.calculate_local_vector_conorms(current_vector)
 
         save_pca_state(context, pca)
         return reply(arrays={"LOCAL_CONORMS": local_conorms["LOCAL_CONORMS"]})
@@ -390,19 +386,36 @@ def query(msg: Message, context: Context):
 
         save_pca_state(context, pca)
         return reply(
-            arrays={"LOCAL_ORTHOGONALISE": local_eigenvector_norm["LOCAL_EIGENVECTOR_NORM"]}
+            arrays={"LOCAL_EIGENVECTOR_NORM": local_eigenvector_norm["LOCAL_EIGENVECTOR_NORM"]}
         )
 
-    #------------
-    # // update h
-    #------------
-    elif stage == "normalise_g_upgate_h":
+    #--------------------------------------------
+    # // Normalize one distributed column of G
+    #--------------------------------------------
+    elif stage == "normalise_g_column":
         global_eigenvector_norm = msg.content["arrays"]["GLOBAL_EIGENVECTOR_NORM"].numpy()
-        pca.normalise_orthogonalised_matrix(global_eigenvector_norm)
-        h_local = pca.send_h()
+        current_vector = msg.content["config"]["CURRENT_VECTOR"]
+        pca.normalise_current_vector(global_eigenvector_norm, current_vector)
 
         save_pca_state(context, pca)
-        return reply(arrays={"H_LOCAL": h_local["H_LOCAL"]})
+        return reply(metrics={"NORMALISED": 1.0}, mask=False)
+
+    #-------------------------------------------------
+    # // Store singular values, update H, and validate G
+    #-------------------------------------------------
+    elif stage == "finalise_g_update_h":
+        singular_values = msg.content["arrays"]["SINGULAR_VALUES"].numpy()
+        pca.finalise_orthonormalised_matrix(singular_values)
+        h_local = pca.send_h()
+        local_g_gram = pca.pca.G.T @ pca.pca.G
+
+        save_pca_state(context, pca)
+        return reply(
+            arrays={
+                "H_LOCAL": h_local["H_LOCAL"],
+                "LOCAL_G_GRAM": local_g_gram,
+            }
+        )
     
     #-----------------------
     # // compute projections
