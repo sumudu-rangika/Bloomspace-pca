@@ -1,10 +1,11 @@
-"""Unit and integration tests for multi-machine distributed deployment support."""
+"""Tests for distributed deployment scripts, pre-flight checks, and client state."""
 
 import json
 import os
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -186,7 +187,7 @@ def test_atomic_state_persistence_and_seed_restoration(
 
 
 def test_end_to_end_tls_superlink_supernode_deployment(tmp_path: Path) -> None:
-    """Spawn a real TLS-secured flower-superlink and 2 flower-supernode processes and verify federated PCA."""
+    """Spawn flower-superlink and two flower-supernode processes over TLS and check PCA outputs."""
     cert_dir = tmp_path / "certs"
     site_a_dir = tmp_path / "site_a"
     site_b_dir = tmp_path / "site_b"
@@ -196,7 +197,7 @@ def test_end_to_end_tls_superlink_supernode_deployment(tmp_path: Path) -> None:
     for d in (site_a_dir, site_b_dir, out_a_dir, out_b_dir, flwr_home):
         d.mkdir(parents=True, exist_ok=True)
 
-    # Create synthetic genotype datasets at two separate site paths with distinct filenames
+    # Create genotype datasets at two site paths with different filenames
     rng = np.random.default_rng(42)
     n_features = 80
     features = [f"SNP_{i}" for i in range(n_features)]
@@ -235,26 +236,35 @@ def test_end_to_end_tls_superlink_supernode_deployment(tmp_path: Path) -> None:
     node0_port = _get_free_port()
     node1_port = _get_free_port()
 
+    tls_config = tmp_path / "test_tls.toml"
+    tls_config.write_text(
+        "\n".join(
+            [
+                'description = "End-to-end TLS test config"',
+                f'superlink_address = "127.0.0.1:{fleet_port}"',
+                f'control_address = "127.0.0.1:{control_port}"',
+                'fleet_bind_host = "127.0.0.1"',
+                f"fleet_bind_port = {fleet_port}",
+                'control_bind_host = "127.0.0.1"',
+                f"control_bind_port = {control_port}",
+                "use_tls = true",
+                f'root_certificates = "{cert_dir / "ca.crt"}"',
+                f'server_certfile = "{cert_dir / "server.crt"}"',
+                f'server_keyfile = "{cert_dir / "server.key"}"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
     processes: list[subprocess.Popen] = []
     try:
-        # 2. Start SuperLink with TLS
+        # 2. Start SuperLink with TLS using a TOML config file
         superlink_proc = subprocess.Popen(
             [
                 str(REPO_ROOT / "scripts" / "run_superlink.sh"),
-                "--fleet-host",
-                "127.0.0.1",
-                "--fleet-port",
-                str(fleet_port),
-                "--control-host",
-                "127.0.0.1",
-                "--control-port",
-                str(control_port),
-                "--ssl-certfile",
-                str(cert_dir / "server.crt"),
-                "--ssl-keyfile",
-                str(cert_dir / "server.key"),
-                "--ssl-ca-certfile",
-                str(cert_dir / "ca.crt"),
+                "--config",
+                str(tls_config),
             ],
             cwd=REPO_ROOT,
         )
@@ -262,12 +272,12 @@ def test_end_to_end_tls_superlink_supernode_deployment(tmp_path: Path) -> None:
         _wait_for_port("127.0.0.1", fleet_port, timeout=20.0)
         _wait_for_port("127.0.0.1", control_port, timeout=20.0)
 
-        # 3. Start two isolated SuperNode processes (simulating two separate machines)
+        # 3. Start two SuperNode processes
         node0_proc = subprocess.Popen(
             [
                 str(REPO_ROOT / "scripts" / "run_supernode.sh"),
-                "--superlink",
-                f"127.0.0.1:{fleet_port}",
+                "--config",
+                str(tls_config),
                 "--partition-id",
                 "0",
                 "--data-dir",
@@ -278,8 +288,6 @@ def test_end_to_end_tls_superlink_supernode_deployment(tmp_path: Path) -> None:
                 str(out_a_dir),
                 "--port",
                 str(node0_port),
-                "--root-certificates",
-                str(cert_dir / "ca.crt"),
             ],
             cwd=REPO_ROOT,
         )
@@ -288,8 +296,8 @@ def test_end_to_end_tls_superlink_supernode_deployment(tmp_path: Path) -> None:
         node1_proc = subprocess.Popen(
             [
                 str(REPO_ROOT / "scripts" / "run_supernode.sh"),
-                "--superlink",
-                f"127.0.0.1:{fleet_port}",
+                "--config",
+                str(tls_config),
                 "--partition-id",
                 "1",
                 "--data-dir",
@@ -300,8 +308,6 @@ def test_end_to_end_tls_superlink_supernode_deployment(tmp_path: Path) -> None:
                 str(out_b_dir),
                 "--port",
                 str(node1_port),
-                "--root-certificates",
-                str(cert_dir / "ca.crt"),
             ],
             cwd=REPO_ROOT,
         )
@@ -314,10 +320,8 @@ def test_end_to_end_tls_superlink_supernode_deployment(tmp_path: Path) -> None:
         subprocess.run(
             [
                 str(REPO_ROOT / "scripts" / "run_federated.sh"),
-                "--superlink",
-                f"127.0.0.1:{control_port}",
-                "--root-certificates",
-                str(cert_dir / "ca.crt"),
+                "--config",
+                str(tls_config),
                 "--expected-clients",
                 "2",
                 "--num-components",
@@ -363,8 +367,8 @@ def test_end_to_end_tls_superlink_supernode_deployment(tmp_path: Path) -> None:
                     proc.kill()
 
 
-def test_check_network_script_diagnostics(tmp_path: Path) -> None:
-    """Verify check_network.py detects READY, WAITING_FOR_SUPERLINK, and NOT_READY states with remediation."""
+def test_dry_run_preflight_server_and_client_diagnostics(tmp_path: Path) -> None:
+    """Verify --dry-run preflight adapts to config (TLS vs plaintext, server vs client) and fails closed."""
     cert_dir = tmp_path / "certs"
     data_dir = tmp_path / "data"
     out_dir = tmp_path / "out"
@@ -391,13 +395,114 @@ def test_check_network_script_diagnostics(tmp_path: Path) -> None:
     )
 
     closed_port = _get_free_port()
+    free_control_port = _get_free_port()
     node_port = _get_free_port()
 
-    # 1. Closed port (ECONNREFUSED) -> WAITING_FOR_SUPERLINK (exits 0 with --allow-superlink-offline)
+    tls_cfg = tmp_path / "tls.toml"
+    tls_cfg.write_text(
+        "\n".join(
+            [
+                f'superlink_address = "127.0.0.1:{closed_port}"',
+                f'control_address = "127.0.0.1:{free_control_port}"',
+                'fleet_bind_host = "127.0.0.1"',
+                f"fleet_bind_port = {closed_port}",
+                'control_bind_host = "127.0.0.1"',
+                f"control_bind_port = {free_control_port}",
+                "use_tls = true",
+                f'root_certificates = "{cert_dir / "ca.crt"}"',
+                f'server_certfile = "{cert_dir / "server.crt"}"',
+                f'server_keyfile = "{cert_dir / "server.key"}"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. Server --dry-run with valid TLS config -> READY
+    res_srv_ready = subprocess.run(
+        [
+            str(REPO_ROOT / "scripts" / "run_superlink.sh"),
+            "--config",
+            str(tls_cfg),
+            "--dry-run",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+    )
+    assert res_srv_ready.returncode == 0
+    assert json.loads(res_srv_ready.stdout)["overall_status"] == "READY"
+
+    # 2. Server --dry-run with local.toml (use_tls = false) -> READY + explicit plaintext warning
+    res_srv_local = subprocess.run(
+        [
+            str(REPO_ROOT / "scripts" / "run_superlink.sh"),
+            "--config",
+            "config/local.toml",
+            "--fleet-port",
+            str(closed_port),
+            "--control-port",
+            str(free_control_port),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+    )
+    assert res_srv_local.returncode == 0
+    assert "WARNING: TLS IS DISABLED" in res_srv_local.stdout
+    assert "[!] TLS encryption (use_tls = false)" in res_srv_local.stdout
+
+    # 3. Server fails closed when use_tls = true and server cert is missing (no silent downgrade)
+    res_srv_missing_cert = subprocess.run(
+        [
+            str(REPO_ROOT / "scripts" / "run_superlink.sh"),
+            "--config",
+            str(tls_cfg),
+            "--ssl-certfile",
+            str(tmp_path / "nonexistent.crt"),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+    )
+    assert res_srv_missing_cert.returncode != 0
+    assert "ERROR: TLS is enabled" in res_srv_missing_cert.stderr
+
+    # 4. Client --dry-run: closed port -> WAITING_FOR_SUPERLINK (exits 0 with --allow-superlink-offline)
     res_waiting = subprocess.run(
         [
-            str(REPO_ROOT / ".venv" / "bin" / "python"),
-            str(REPO_ROOT / "scripts" / "check_network.py"),
+            str(REPO_ROOT / "scripts" / "run_supernode.sh"),
+            "--config",
+            str(tls_cfg),
+            "--partition-id",
+            "0",
+            "--data-dir",
+            str(data_dir),
+            "--data-file",
+            "site.tsv.gz",
+            "--output-dir",
+            str(out_dir),
+            "--port",
+            str(node_port),
+            "--dry-run",
+            "--allow-superlink-offline",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+    )
+    assert res_waiting.returncode == 0
+    assert json.loads(res_waiting.stdout)["overall_status"] == "WAITING_FOR_SUPERLINK"
+
+    # 5. Client --dry-run with local.toml (use_tls = false): does NOT require ca.crt, emits plaintext warning
+    res_cli_local = subprocess.run(
+        [
+            str(REPO_ROOT / "scripts" / "run_supernode.sh"),
+            "--config",
+            "config/local.toml",
             "--superlink",
             f"127.0.0.1:{closed_port}",
             "--partition-id",
@@ -408,30 +513,27 @@ def test_check_network_script_diagnostics(tmp_path: Path) -> None:
             "site.tsv.gz",
             "--output-dir",
             str(out_dir),
-            "--root-certificates",
-            str(cert_dir / "ca.crt"),
             "--port",
             str(node_port),
+            "--root-certificates",
+            str(tmp_path / "missing_ca.crt"),
+            "--dry-run",
             "--allow-superlink-offline",
-            "--json",
         ],
         capture_output=True,
         text=True,
         cwd=REPO_ROOT,
     )
-    assert res_waiting.returncode == 0
-    payload_waiting = json.loads(res_waiting.stdout)
-    assert payload_waiting["overall_status"] == "WAITING_FOR_SUPERLINK"
+    assert res_cli_local.returncode == 0
+    assert "WARNING: TLS IS DISABLED" in res_cli_local.stdout
+    assert "WHAT THIS SITE HAS:" in res_cli_local.stdout
 
-    # 2. Missing dataset -> NOT_READY (exits 1) and plain-text checklist formatting
+    # 6. Client --dry-run with missing dataset -> NOT_READY (exit 1) & checklist formatting
     res_missing_text = subprocess.run(
         [
-            str(REPO_ROOT / ".venv" / "bin" / "python"),
-            str(REPO_ROOT / "scripts" / "check_network.py"),
-            "--profile",
-            "local",
-            "--superlink",
-            f"127.0.0.1:{closed_port}",
+            str(REPO_ROOT / "scripts" / "run_supernode.sh"),
+            "--config",
+            str(tls_cfg),
             "--partition-id",
             "0",
             "--data-dir",
@@ -440,10 +542,9 @@ def test_check_network_script_diagnostics(tmp_path: Path) -> None:
             "missing.tsv.gz",
             "--output-dir",
             str(out_dir),
-            "--root-certificates",
-            str(cert_dir / "ca.crt"),
             "--port",
             str(node_port),
+            "--dry-run",
         ],
         capture_output=True,
         text=True,
@@ -458,38 +559,31 @@ def test_check_network_script_diagnostics(tmp_path: Path) -> None:
     assert "Found:" in res_missing_text.stdout
     assert "HOW TO PROGRESS:" in res_missing_text.stdout
 
-    res_missing = subprocess.run(
+    # 7. Client fails closed (non-dry-run) when use_tls = true and CA cert is missing
+    res_cli_missing_ca = subprocess.run(
         [
-            str(REPO_ROOT / ".venv" / "bin" / "python"),
-            str(REPO_ROOT / "scripts" / "check_network.py"),
-            "--profile",
-            "local",
-            "--superlink",
-            f"127.0.0.1:{closed_port}",
+            str(REPO_ROOT / "scripts" / "run_supernode.sh"),
+            "--config",
+            str(tls_cfg),
+            "--root-certificates",
+            str(tmp_path / "missing_ca.crt"),
             "--partition-id",
             "0",
             "--data-dir",
             str(data_dir),
             "--data-file",
-            "missing.tsv.gz",
+            "site.tsv.gz",
             "--output-dir",
             str(out_dir),
-            "--root-certificates",
-            str(cert_dir / "ca.crt"),
-            "--port",
-            str(node_port),
-            "--json",
         ],
         capture_output=True,
         text=True,
         cwd=REPO_ROOT,
     )
-    assert res_missing.returncode == 1
-    payload_missing = json.loads(res_missing.stdout)
-    assert payload_missing["overall_status"] == "NOT_READY"
-    assert payload_missing["profile"] == "local"
+    assert res_cli_missing_ca.returncode != 0
+    assert "ERROR: TLS is enabled" in res_cli_missing_ca.stderr
 
-    # 3. Live TLS listener -> READY (exits 0)
+    # 8. Live TLS listener -> Client --dry-run reports READY (exit 0)
     tls_port = _get_free_port()
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_ctx.load_cert_chain(certfile=str(cert_dir / "server.crt"), keyfile=str(cert_dir / "server.key"))
@@ -522,8 +616,9 @@ def test_check_network_script_diagnostics(tmp_path: Path) -> None:
     try:
         res_ready = subprocess.run(
             [
-                str(REPO_ROOT / ".venv" / "bin" / "python"),
-                str(REPO_ROOT / "scripts" / "check_network.py"),
+                str(REPO_ROOT / "scripts" / "run_supernode.sh"),
+                "--config",
+                str(tls_cfg),
                 "--superlink",
                 f"127.0.0.1:{tls_port}",
                 "--partition-id",
@@ -534,10 +629,9 @@ def test_check_network_script_diagnostics(tmp_path: Path) -> None:
                 "site.tsv.gz",
                 "--output-dir",
                 str(out_dir),
-                "--root-certificates",
-                str(cert_dir / "ca.crt"),
                 "--port",
                 str(node_port),
+                "--dry-run",
                 "--json",
             ],
             capture_output=True,
@@ -547,6 +641,7 @@ def test_check_network_script_diagnostics(tmp_path: Path) -> None:
         assert res_ready.returncode == 0
         payload_ready = json.loads(res_ready.stdout)
         assert payload_ready["overall_status"] == "READY"
+        assert payload_ready["tls_enabled"] is True
     finally:
         stop_event.set()
         raw_srv.close()
@@ -554,7 +649,7 @@ def test_check_network_script_diagnostics(tmp_path: Path) -> None:
 
 
 def test_run_supernode_resolves_relative_paths_to_absolute(tmp_path: Path) -> None:
-    """Verify scripts/run_supernode.sh canonicalizes relative data/output/cert paths before invoking flower-supernode."""
+    """Verify scripts/run_supernode.sh canonicalizes relative paths and warns when TLS is disabled."""
     rel_data = tmp_path / "rel_data"
     rel_out = tmp_path / "rel_out"
     rel_data.mkdir()
@@ -583,11 +678,11 @@ def test_run_supernode_resolves_relative_paths_to_absolute(tmp_path: Path) -> No
     wrapper.write_text(script_text, encoding="utf-8")
     wrapper.chmod(0o755)
 
-    subprocess.run(
+    res = subprocess.run(
         [
             str(wrapper),
-            "--profile",
-            "local",
+            "--config",
+            str(REPO_ROOT / "config" / "local.toml"),
             "--partition-id",
             "1",
             "--data-dir",
@@ -596,65 +691,73 @@ def test_run_supernode_resolves_relative_paths_to_absolute(tmp_path: Path) -> No
             "cohort.tsv.gz",
             "--output-dir",
             "./rel_out",
-            "--insecure",
         ],
+        capture_output=True,
+        text=True,
         check=True,
         cwd=tmp_path,
     )
 
+    assert "WARNING: TLS IS DISABLED" in res.stderr
     captured = capture_file.read_text(encoding="utf-8")
     assert f'data-dir="{rel_data.resolve()}"' in captured
     assert f'output-dir="{rel_out.resolve()}"' in captured
     assert 'data-file="cohort.tsv.gz"' in captured
 
 
-def test_deployment_config_profiles_load_without_hardcoded_ips() -> None:
-    """Verify config/deployments.toml defines both local and goe_pilot profiles and loads cleanly."""
+def test_deployment_configs_load_without_hardcoded_ips() -> None:
+    """Verify TOML deployment configs load and scripts contain no server IP literals."""
     res_local = subprocess.run(
         [
             str(REPO_ROOT / ".venv" / "bin" / "python"),
             str(REPO_ROOT / "scripts" / "deployment_config.py"),
-            "--profile",
-            "local",
+            "--config",
+            "config/local.toml",
         ],
         capture_output=True,
         text=True,
         check=True,
         cwd=REPO_ROOT,
     )
-    assert "DEPLOY_PROFILE: local" in res_local.stdout
-    assert "DEPLOY_FLEET_ADDRESS: 127.0.0.1:9092" in res_local.stdout
+    assert "DEPLOY_SUPERLINK_ADDRESS: 127.0.0.1:9092" in res_local.stdout
+    assert "DEPLOY_USE_TLS: false" in res_local.stdout
 
-    res_goe = subprocess.run(
+    res_pilot = subprocess.run(
         [
             str(REPO_ROOT / ".venv" / "bin" / "python"),
             str(REPO_ROOT / "scripts" / "deployment_config.py"),
-            "--profile",
-            "goe_pilot",
+            "--config",
+            "config/goe_pilot.toml",
         ],
         capture_output=True,
         text=True,
         check=True,
         cwd=REPO_ROOT,
     )
-    assert "DEPLOY_PROFILE: goe_pilot" in res_goe.stdout
-    assert "DEPLOY_ROOT_CERTIFICATES:" in res_goe.stdout
-    assert "goe-ca.crt" in res_goe.stdout
+    assert "DEPLOY_USE_TLS: true" in res_pilot.stdout
+    assert "goe-ca.crt" in res_pilot.stdout
 
-    res_goe_lan = subprocess.run(
+    res_pilot_lan = subprocess.run(
         [
             str(REPO_ROOT / ".venv" / "bin" / "python"),
             str(REPO_ROOT / "scripts" / "deployment_config.py"),
-            "--profile",
-            "goe_pilot",
-            "--use-lan",
+            "--config",
+            "config/goe_pilot_lan.toml",
         ],
         capture_output=True,
         text=True,
         check=True,
         cwd=REPO_ROOT,
     )
-    assert "DEPLOY_FLEET_ADDRESS: 192.168.1.210:9092" in res_goe_lan.stdout
+    assert "DEPLOY_USE_TLS: true" in res_pilot_lan.stdout
+    assert "192.168.1.210:9092" in res_pilot_lan.stdout
+
+    # Verify zero hardcoded central server IPs in scripts/
+    for script_path in (REPO_ROOT / "scripts").glob("*"):
+        if script_path.is_file():
+            content = script_path.read_text(encoding="utf-8", errors="ignore")
+            assert "194.210.121.88" not in content, f"Hardcoded public IP found in {script_path}"
+            assert "192.168.1.210" not in content, f"Hardcoded LAN IP found in {script_path}"
 
 
 def test_init_reduced_invariant_to_svd_sign_flips(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -673,11 +776,11 @@ def test_init_reduced_invariant_to_svd_sign_flips(monkeypatch: pytest.MonkeyPatc
         site.tabdata = SimpleNamespace(scaled=scaled.copy())
         return site
 
-    # Site A runs standard np.linalg.svd
+    # Site A runs np.linalg.svd
     site_a = _make_site()
     cov_a = site_a.init_reduced()
 
-    # Site B simulates another CPU/BLAS returning arbitrary opposite signs on half the columns
+    # Site B flips the signs of alternating columns returned by np.linalg.svd
     orig_svd = np.linalg.svd
     flip_signs = np.array([1.0 if i % 2 == 0 else -1.0 for i in range(k * n_iter)])
 
@@ -692,3 +795,38 @@ def test_init_reduced_invariant_to_svd_sign_flips(monkeypatch: pytest.MonkeyPatc
     assert cov_a.shape == (k * n_iter - 1, k * n_iter - 1)
     assert np.allclose(site_a.pca.reduced, site_b.pca.reduced, atol=1e-12)
     assert np.allclose(cov_a, cov_b, atol=1e-12)
+
+
+def test_preflight_clock_sync_check_reports_pass_and_warn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify check_clock_sync reports PASS when synchronized and WARN when unsynchronized."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import preflight
+
+    report_ok = preflight.ReadinessReport(
+        role="server",
+        hostname="host",
+        local_ips=["127.0.0.1"],
+        config_file="config/goe_pilot.toml",
+        target_address="0.0.0.0:9092",
+        tls_enabled=True,
+        is_local_mode=False,
+        overall_status="READY",
+    )
+    monkeypatch.setattr(preflight.subprocess, "check_output", lambda *a, **kw: "yes\n")
+    preflight.check_clock_sync(report_ok)
+    assert report_ok.checks[-1].status == "PASS"
+
+    report_warn = preflight.ReadinessReport(
+        role="client",
+        hostname="host",
+        local_ips=["127.0.0.1"],
+        config_file="config/goe_pilot.toml",
+        target_address="194.210.121.88:9092",
+        tls_enabled=True,
+        is_local_mode=False,
+        overall_status="READY",
+    )
+    monkeypatch.setattr(preflight.subprocess, "check_output", lambda *a, **kw: "no\n")
+    preflight.check_clock_sync(report_warn)
+    assert report_warn.checks[-1].status == "WARN"
+    assert ">5s" in report_warn.checks[-1].detail

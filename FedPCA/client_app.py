@@ -28,7 +28,7 @@ RANDOM_SEED_STATE_KEY = "random-seed"
 
 
 def get_partition_id(context: Context) -> int:
-    """Resolve logical client partition ID from node_config or environment without global caching."""
+    """Read client partition ID from node_config or FEDPCA_PARTITION_ID."""
     if "partition-id" in context.node_config:
         return int(context.node_config["partition-id"])
     if "partition_id" in context.node_config:
@@ -39,7 +39,7 @@ def get_partition_id(context: Context) -> int:
 
 
 def get_data_dir(context: Context) -> str:
-    """Resolve local dataset directory or file path from node_config, environment, or run_config."""
+    """Read dataset directory or file path from node_config, environment, or run_config."""
     for key in ("data-dir", "data_dir"):
         if key in context.node_config and str(context.node_config[key]).strip():
             return str(context.node_config[key]).strip()
@@ -49,7 +49,7 @@ def get_data_dir(context: Context) -> str:
 
 
 def get_data_file(context: Context) -> Optional[str]:
-    """Resolve optional explicit dataset filename or path from node_config or environment."""
+    """Read dataset filename or path from node_config or FEDPCA_DATA_FILE."""
     for key in ("data-file", "data_file"):
         if key in context.node_config and str(context.node_config[key]).strip():
             return str(context.node_config[key]).strip()
@@ -59,7 +59,7 @@ def get_data_file(context: Context) -> Optional[str]:
 
 
 def get_output_dir(context: Context) -> str:
-    """Resolve local base output directory from node_config, environment, or run_config."""
+    """Read output directory path from node_config, environment, or run_config."""
     for key in ("output-dir", "output_dir"):
         if key in context.node_config and str(context.node_config[key]).strip():
             return str(context.node_config[key]).strip()

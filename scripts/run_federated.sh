@@ -1,15 +1,14 @@
 #!/bin/bash
-# Submit a Federated PCA run to a running Flower SuperLink driven by config/deployments.toml profiles
+# Submit a Federated PCA run to a Flower SuperLink using settings from a TOML deployment config.
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$SCRIPT_DIR/.venv/bin:$PATH"
 export FLWR_DISABLE_RUNTIME_DEPENDENCY_INSTALLATION=1
 
-CONFIG_FILE="${DEPLOY_CONFIG:-$SCRIPT_DIR/config/deployments.toml}"
-PROFILE="${DEPLOY_PROFILE:-}"
+CONFIG_FILE="${DEPLOY_CONFIG:-$SCRIPT_DIR/config/local.toml}"
 
-# First pass: extract --config / --profile before applying profile defaults
+# First pass: extract --config before applying config defaults
 ORIG_ARGS=("$@")
 i=0
 while [ $i -lt ${#ORIG_ARGS[@]} ]; do
@@ -18,24 +17,23 @@ while [ $i -lt ${#ORIG_ARGS[@]} ]; do
       CONFIG_FILE="${ORIG_ARGS[$((i+1))]}"
       i=$((i+2))
       ;;
-    --profile)
-      PROFILE="${ORIG_ARGS[$((i+1))]}"
-      i=$((i+2))
-      ;;
     *)
       i=$((i+1))
       ;;
   esac
 done
 
-PROFILE_CMD=(python3 "$SCRIPT_DIR/scripts/deployment_config.py" --config "$CONFIG_FILE" --shell)
-[ -n "$PROFILE" ] && PROFILE_CMD+=(--profile "$PROFILE")
-eval "$("${PROFILE_CMD[@]}")"
+eval "$(python3 "$SCRIPT_DIR/scripts/deployment_config.py" --config "$CONFIG_FILE" --shell)"
 
 SUPERLINK_CONTROL="${SUPERLINK_CONTROL:-$DEPLOY_CONTROL_ADDRESS}"
 ROOT_CERTIFICATES="${ROOT_CERTIFICATES:-$DEPLOY_ROOT_CERTIFICATES}"
-FORCE_INSECURE="$DEPLOY_INSECURE"
+USE_TLS="$DEPLOY_USE_TLS"
 STREAM_FLAG="--stream"
+
+DRY_RUN=false
+DRY_RUN_JSON=false
+DRY_RUN_ALLOW_OFFLINE=false
+DRY_RUN_TIMEOUT=""
 
 EXPECTED_CLIENTS="${EXPECTED_CLIENTS:-}"
 NUM_COMPONENTS="${NUM_COMPONENTS:-}"
@@ -49,7 +47,7 @@ EXTRA_RUN_CONFIGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --config|--profile)
+    --config)
       shift 2
       ;;
     --superlink|--control-address)
@@ -60,9 +58,29 @@ while [[ $# -gt 0 ]]; do
       ROOT_CERTIFICATES="$2"
       shift 2
       ;;
-    --insecure)
-      FORCE_INSECURE=true
+    --tls)
+      USE_TLS=true
       shift 1
+      ;;
+    --no-tls|--insecure)
+      USE_TLS=false
+      shift 1
+      ;;
+    --dry-run)
+      DRY_RUN=true
+      shift 1
+      ;;
+    --json)
+      DRY_RUN_JSON=true
+      shift 1
+      ;;
+    --allow-superlink-offline)
+      DRY_RUN_ALLOW_OFFLINE=true
+      shift 1
+      ;;
+    --timeout)
+      DRY_RUN_TIMEOUT="$2"
+      shift 2
       ;;
     --no-stream)
       STREAM_FLAG=""
@@ -110,12 +128,60 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Use a project-scoped FLWR_HOME so we never clobber the user's ~/.flwr/config.toml
+resolve_abs_path() {
+  python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1"
+}
+
+[ -n "$ROOT_CERTIFICATES" ] && ROOT_CERTIFICATES="$(resolve_abs_path "$ROOT_CERTIFICATES")"
+
+if [ "$DRY_RUN" = true ]; then
+  PY_BIN="$SCRIPT_DIR/.venv/bin/python"
+  [ -x "$PY_BIN" ] || PY_BIN="python3"
+  PREFLIGHT_ARGS=(
+    "$PY_BIN" "$SCRIPT_DIR/scripts/preflight.py"
+    --role submit
+    --config "$DEPLOY_CONFIG_FILE"
+    --superlink "$SUPERLINK_CONTROL"
+  )
+  [ -n "$ROOT_CERTIFICATES" ] && PREFLIGHT_ARGS+=(--root-certificates "$ROOT_CERTIFICATES")
+  if [ "$USE_TLS" = true ]; then
+    PREFLIGHT_ARGS+=(--tls)
+  else
+    PREFLIGHT_ARGS+=(--no-tls)
+  fi
+  [ "$DRY_RUN_JSON" = true ] && PREFLIGHT_ARGS+=(--json)
+  [ "$DRY_RUN_ALLOW_OFFLINE" = true ] && PREFLIGHT_ARGS+=(--allow-superlink-offline)
+  [ -n "$DRY_RUN_TIMEOUT" ] && PREFLIGHT_ARGS+=(--timeout "$DRY_RUN_TIMEOUT")
+  exec "${PREFLIGHT_ARGS[@]}"
+fi
+
+# Store Flower CLI config in .flwr_home to avoid modifying ~/.flwr/config.toml.
 export FLWR_HOME="${FLWR_HOME:-$SCRIPT_DIR/.flwr_home}"
 mkdir -p "$FLWR_HOME"
 
-if [ "$FORCE_INSECURE" = true ] || [ ! -f "$ROOT_CERTIFICATES" ]; then
-  SEC_STATUS="INSECURE (TLS disabled)"
+if [ "$USE_TLS" = true ]; then
+  if [ ! -f "$ROOT_CERTIFICATES" ]; then
+    echo "ERROR: TLS is enabled (use_tls = true) in ${DEPLOY_CONFIG_FILE}, but Root CA certificate was not found:" >&2
+    echo "  - $ROOT_CERTIFICATES" >&2
+    echo "Provide a valid CA certificate or set \`use_tls = false\` for local-only testing." >&2
+    exit 1
+  fi
+  SEC_STATUS="SECURE (TLS 1.3 Enabled with $ROOT_CERTIFICATES)"
+  cat > "$FLWR_HOME/config.toml" <<EOF
+[superlink]
+default = "remote-deployment"
+
+[superlink.remote-deployment]
+address = "${SUPERLINK_CONTROL}"
+root-certificates = "${ROOT_CERTIFICATES}"
+EOF
+else
+  SEC_STATUS="INSECURE (TLS DISABLED — plaintext)"
+  echo "=============================================" >&2
+  echo "WARNING: TLS IS DISABLED (PLAINTEXT MODE)!" >&2
+  echo "Run submission traffic to SuperLink is UNENCRYPTED." >&2
+  echo "Use ONLY for local testing — set \`use_tls = true\` for distributed deployments." >&2
+  echo "=============================================" >&2
   cat > "$FLWR_HOME/config.toml" <<EOF
 [superlink]
 default = "remote-deployment"
@@ -123,17 +189,6 @@ default = "remote-deployment"
 [superlink.remote-deployment]
 address = "${SUPERLINK_CONTROL}"
 insecure = true
-EOF
-else
-  ROOT_CERT_ABS="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$ROOT_CERTIFICATES")"
-  SEC_STATUS="SECURE (TLS Enabled with $ROOT_CERT_ABS)"
-  cat > "$FLWR_HOME/config.toml" <<EOF
-[superlink]
-default = "remote-deployment"
-
-[superlink.remote-deployment]
-address = "${SUPERLINK_CONTROL}"
-root-certificates = "${ROOT_CERT_ABS}"
 EOF
 fi
 
@@ -150,7 +205,7 @@ RUN_CONFIG_ARGS+=("${EXTRA_RUN_CONFIGS[@]}")
 
 echo "============================================="
 echo "Submitting Federated PCA Run to SuperLink"
-echo "  Profile:      ${DEPLOY_PROFILE} (${CONFIG_FILE})"
+echo "  Config:       ${DEPLOY_CONFIG_FILE}"
 echo "  Control API:  ${SUPERLINK_CONTROL}"
 echo "  Security:     ${SEC_STATUS}"
 [ ${#RUN_CONFIG_ARGS[@]} -gt 0 ] && echo "  Overrides:    ${RUN_CONFIG_ARGS[*]}"

@@ -50,7 +50,7 @@ echo "  Server IPs:   ${SERVER_IPS[*]}"
 echo "  Domains:      ${SERVER_DOMAINS[*]}"
 echo "============================================="
 
-# 1. Generate Root CA with RFC 5280 strict X.509v3 CA extensions (required by Python 3.13+ / OpenSSL 3)
+# 1. Generate Root CA with RFC 5280 X.509v3 CA extensions (required by Python 3.13+ / OpenSSL 3)
 echo "--> Generating Certificate Authority (CA)..."
 openssl req -x509 -newkey rsa:4096 -days "$DAYS" -nodes \
   -keyout ca.key -out ca.crt \
@@ -120,7 +120,7 @@ openssl x509 -req -in client.csr \
   -out client.crt -days "$DAYS" \
   2>/dev/null
 
-# Cleanup CSRs and temporary config
+# Remove CSRs and OpenSSL config file
 rm -f server.csr client.csr "$SAN_CONFIG" ca.srl
 chmod 600 *.key
 chmod 644 *.crt

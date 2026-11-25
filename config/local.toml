@@ -1,0 +1,16 @@
+# Configuration for localhost SuperLink and SuperNode runs.
+# TLS is disabled by default; scripts print a warning when TLS is off.
+description = "Local test deployment (localhost)"
+
+superlink_address = "127.0.0.1:9092"
+control_address = "127.0.0.1:9093"
+
+fleet_bind_host = "127.0.0.1"
+fleet_bind_port = 9092
+control_bind_host = "127.0.0.1"
+control_bind_port = 9093
+
+use_tls = false
+root_certificates = "certificates/ca.crt"
+server_certfile = "certificates/server.crt"
+server_keyfile = "certificates/server.key"

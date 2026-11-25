@@ -399,11 +399,10 @@ class FCFederatedPCA:
         return self.out
         
     def init_reduced(self):
-        """Project local scaled data onto a sign-canonical orthonormal basis of H_list.
+        """Project scaled data onto an orthonormal basis of H_list.
 
-        Uses exact thin SVD with deterministic sign canonicalization (`svd_flip`)
-        so that all distributed sites agree on the column signs of H regardless
-        of CPU architecture, BLAS thread count, or Python/SciPy build.
+        Applies SVD and svd_flip so clients produce the same column signs for H
+        across CPU architectures, BLAS thread counts, and Python/SciPy builds.
         """
         H_stack = np.concatenate(self.pca.H_list, axis=1)
         tempo_k = max(1, min(H_stack.shape[0], H_stack.shape[1]) - 1)

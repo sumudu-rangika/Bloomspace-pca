@@ -1,0 +1,15 @@
+# Configuration for GoE pilot deployment using the LAN endpoint over TLS 1.3.
+description = "GoE pilot deployment (internal LAN endpoint)"
+
+superlink_address = "192.168.1.210:9092"
+control_address = "127.0.0.1:9093"
+
+fleet_bind_host = "0.0.0.0"
+fleet_bind_port = 9092
+control_bind_host = "127.0.0.1"
+control_bind_port = 9093
+
+use_tls = true
+root_certificates = "certificates/goe-ca.crt"
+server_certfile = "certificates/server.crt"
+server_keyfile = "certificates/server.key"

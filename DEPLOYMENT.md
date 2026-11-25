@@ -1,11 +1,12 @@
 # Multi-Machine Deployment Guide
 
-All central server addresses and TLS certificate paths live in [`config/deployments.toml`](config/deployments.toml) (no IPs are hardcoded in scripts):
+All central server addresses, ports, and TLS settings live in flat TOML config files under `config/` (no IPs are hardcoded in scripts):
 
-- **`local`**: localhost test deployment (`127.0.0.1:9092` / `:9093`).
-- **`goe_pilot`**: pilot deployment with central SuperLink on `goe` (uses `certificates/goe-ca.crt`; supports `--use-lan` for machines on the same cloud LAN).
+- [`config/local.toml`](config/local.toml) — localhost test deployment (`127.0.0.1:9092`, `use_tls = false` by default).
+- [`config/goe_pilot.toml`](config/goe_pilot.toml) — pilot distributed deployment (central server public endpoint, `use_tls = true`, `certificates/goe-ca.crt`).
+- [`config/goe_pilot_lan.toml`](config/goe_pilot_lan.toml) — pilot deployment for nodes on the same internal datacenter LAN (`use_tls = true`, `certificates/goe-ca.crt`).
 
-Pass `--profile <local|goe_pilot>` to all scripts below.
+To target another central server, copy one of the files above and edit `superlink_address`, `use_tls`, and certificate paths. Setting `use_tls = false` displays an explicit unencrypted-traffic warning and should only be used for local testing.
 
 ---
 
@@ -13,14 +14,15 @@ Pass `--profile <local|goe_pilot>` to all scripts below.
 
 ### Requirements
 
-- **System software** *(everything else—Python 3.13, Flower, NumPy, SciPy, scikit-learn—is installed by `uv`)*:
+- **System software** *(Python 3.13, Flower, NumPy, SciPy, scikit-learn are installed automatically by `uv`)*:
   - `git`, `bash`, [`uv`](https://docs.astral.sh/uv/)
-  - `openssl` *(only needed if generating new TLS certificates)*
+  - `openssl` *(only needed when generating new TLS certificates)*
 - **Ports to open:**
   - Inbound **TCP `9092`** (restrict to partner client IPs) — Flower Fleet API.
   - Inbound **TCP `9093`** *only* if submitting runs from another machine (keep localhost-only when running `run_federated.sh` on the central server).
   - Inbound **TCP `22`** *only* if remote clients connect via SSH tunnel.
-- **Files:** TLS certificates (`certificates/ca.crt`, `certificates/server.crt`, `certificates/server.key`). Private keys stay on the central server only.
+- **Files:** TLS certificates (`certificates/ca.crt`, `certificates/server.crt`, `certificates/server.key`) when `use_tls = true`. Private keys stay on the central server only.
+- **Clock:** System clock synchronized via NTP (`<= 5s` skew between server and clients is enforced by Flower node authentication).
 
 ```bash
 # Example UFW rule on Central Server (repeat per partner client IP):
@@ -50,23 +52,29 @@ For `goe_pilot`, the public Root CA certificate is already committed at `certifi
 scp certificates/ca.crt <user>@<client-host>:<repo-path>/certificates/ca.crt
 ```
 
-### 1.3 Start SuperLink
+### 1.3 Pre-Flight Check (`--dry-run`) & Start SuperLink
 
-Keep running in a terminal, `tmux`, or `screen`:
+Verify Python/Flower `.venv`, bind ports (`9092`/`9093`), and matching TLS cert/key/CA files before launching:
 
 ```bash
-./scripts/run_superlink.sh --profile goe_pilot --client-wait-timeout 300
+./scripts/run_superlink.sh --config config/goe_pilot.toml --dry-run
 ```
 
-*(For local testing: `./scripts/run_superlink.sh --profile local`.)*
+Once `OVERALL STATUS: READY`, remove `--dry-run` to start SuperLink (keep running in a terminal, `tmux`, or `screen`):
+
+```bash
+./scripts/run_superlink.sh --config config/goe_pilot.toml --client-wait-timeout 300
+```
+
+*(For local testing: `./scripts/run_superlink.sh --config config/local.toml`.)*
 
 ### 1.4 Submit Federated PCA Run
 
-Once all `<N_CLIENTS>` client SuperNodes are connected, trigger the computation from a second terminal on the central server:
+Once all `<N_CLIENTS>` client SuperNodes are connected, verify readiness (`--dry-run`) or submit the run from a second terminal on the central server:
 
 ```bash
 ./scripts/run_federated.sh \
-  --profile goe_pilot \
+  --config config/goe_pilot.toml \
   --expected-clients <N_CLIENTS> \
   --num-components 10 \
   --n-iter 5 \
@@ -87,7 +95,7 @@ pkill -f "[f]lower-super"
 
 ### Requirements
 
-- **System software** *(everything else—Python 3.13, Flower, NumPy, SciPy, scikit-learn—is installed by `uv`)*:
+- **System software** *(Python 3.13, Flower, NumPy, SciPy, scikit-learn are installed automatically by `uv`)*:
   - `git`, `bash`, [`uv`](https://docs.astral.sh/uv/)
   - `ssh` *(only if connecting via SSH tunnel)*
 - **Ports to open:**
@@ -99,6 +107,7 @@ pkill -f "[f]lower-super"
   - Tab-delimited genotype matrix (`.tsv` or `.tsv.gz`): **rows = SNPs/features** (identical feature IDs and exact same row order across all sites) and **columns = samples** (`0`/`1`/`2` dosages).
   - Writable output directory.
 - **Network:** `>= 5 Mbps` uplink recommended for genome-wide panels (~200k SNPs, `k=10`, ~17 MB/round).
+- **Clock:** System clock synchronized via NTP (`<= 5s` skew between server and clients is enforced by Flower node authentication).
 
 ### 2.1 Setup
 
@@ -109,64 +118,58 @@ command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 uv sync --frozen --python 3.13
 ```
 
-### 2.2 Pre-Flight Connectivity & Readiness Check
+### 2.2 Pre-Flight Readiness Check (`--dry-run`)
 
-Run [`scripts/check_network.sh`](scripts/check_network.sh) before joining a run. It prints what the site currently has, a `[x]` / `[!]` / `[ ]` checklist of requirements, and numbered **HOW TO PROGRESS** fix steps if anything fails (`exit 0` = ready, `exit 1` = action needed):
+Run `run_supernode.sh` with `--dry-run` using the exact config and dataset arguments you intend to launch with. It adapts checks automatically to your config (`use_tls`, local vs. remote server) and prints a `[x]` / `[!]` / `[ ]` checklist with numbered **HOW TO PROGRESS** steps (`exit 0` = ready, `exit 1` = action needed):
 
 ```bash
-# Standard remote client (uses public address & CA from profile):
-./scripts/check_network.sh \
-  --profile goe_pilot \
+./scripts/run_supernode.sh \
+  --config config/goe_pilot.toml \
   --partition-id <ID> \
   --data-dir ./data \
-  --data-file <SITE_GENOTYPES.tsv.gz>
-
-# Client on the same cloud LAN as goe (uses superlink_lan_address):
-./scripts/check_network.sh \
-  --profile goe_pilot \
-  --use-lan \
-  --partition-id <ID> \
-  --data-dir ./data \
-  --data-file <SITE_GENOTYPES.tsv.gz>
-
-# Optional flags:
-#   --allow-superlink-offline   exit 0 if firewall path is open (ECONNREFUSED) before SuperLink starts
-#   --control-port 9093         also probe Control API port
-#   --json                      emit machine-readable JSON
+  --data-file <SITE_GENOTYPES.tsv.gz> \
+  --output-dir ./FedPCA/output_dir \
+  --dry-run
 ```
 
-If outbound port `9092` is blocked by a perimeter firewall, open an SSH tunnel first and check against `127.0.0.1:19092`:
+Optional dry-run flags:
+- `--allow-superlink-offline` — exit `0` when local setup and firewall path are open (`ECONNREFUSED`) before SuperLink starts.
+- `--json` — emit machine-readable JSON output.
+
+If outbound port `9092` is blocked by a perimeter firewall, open an SSH tunnel first and override `--superlink 127.0.0.1:19092`:
 
 ```bash
 ssh -f -N -L 19092:127.0.0.1:9092 <user>@<CENTRAL_HOST>
 
-./scripts/check_network.sh \
-  --profile goe_pilot \
+./scripts/run_supernode.sh \
+  --config config/goe_pilot.toml \
   --superlink 127.0.0.1:19092 \
   --partition-id <ID> \
   --data-dir ./data \
-  --data-file <SITE_GENOTYPES.tsv.gz>
+  --data-file <SITE_GENOTYPES.tsv.gz> \
+  --output-dir ./FedPCA/output_dir \
+  --dry-run
 ```
 
 Checklist legend:
 - `[x]` Passed — requirement met.
-- `[!]` Warning — non-blocking (e.g., SuperLink not started yet or port already in use).
-- `[ ]` Failed — blocking issue; follow the numbered **HOW TO PROGRESS** steps and re-run.
+- `[!]` Warning — non-blocking (e.g., SuperLink not started yet or TLS disabled in local config).
+- `[ ]` Failed — blocking issue; follow the numbered **HOW TO PROGRESS** steps and re-run `--dry-run`.
 
 ### 2.3 Start Client SuperNode
 
-Assign a unique integer `--partition-id` (`0`, `1`, `2`, ...) to each participating site and keep running until the federated run finishes:
+Assign a unique integer `--partition-id` (`0`, `1`, `2`, ...) to each participating site, remove `--dry-run`, and keep running until the federated run finishes:
 
 ```bash
 ./scripts/run_supernode.sh \
-  --profile goe_pilot \
+  --config config/goe_pilot.toml \
   --partition-id <ID> \
   --data-dir ./data \
   --data-file <SITE_GENOTYPES.tsv.gz> \
   --output-dir ./FedPCA/output_dir
 ```
 
-*(Add `--use-lan` on the same cloud LAN, or `--superlink 127.0.0.1:19092` when using an SSH tunnel.)*
+*(For nodes on the same datacenter LAN, use `--config config/goe_pilot_lan.toml`. For SSH tunnel, pass `--superlink 127.0.0.1:19092`.)*
 
 ### 2.4 Outputs & Stop Client Daemon
 
@@ -193,5 +196,3 @@ Verify exact cross-site consensus across client output directories:
   <site_0_output>/client_0 \
   <site_1_output>/client_1
 ```
-
-*(For local plaintext debugging without TLS, pass `--insecure` to `run_superlink.sh`, `run_supernode.sh`, `check_network.sh`, and `run_federated.sh`.)*

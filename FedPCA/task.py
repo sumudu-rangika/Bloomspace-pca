@@ -16,7 +16,7 @@ def load_dataset(
     data_dir: Union[str, Path],
     data_file: Optional[Union[str, Path]] = None,
 ):
-    """Load a client's genotype dataset from a directory, explicit filename, or direct file path."""
+    """Load a client genotype dataset from a directory, filename, or file path."""
     print("partition_id =", partition_id)
 
     if data_file:
