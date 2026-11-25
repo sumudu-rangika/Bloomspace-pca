@@ -4,7 +4,6 @@ All central server addresses, ports, and TLS settings live in flat TOML config f
 
 - [`config/local.toml`](config/local.toml) — localhost test deployment (`127.0.0.1:9092`, `use_tls = false` by default).
 - [`config/goe_pilot.toml`](config/goe_pilot.toml) — pilot distributed deployment (central server public endpoint, `use_tls = true`, `certificates/goe-ca.crt`).
-- [`config/goe_pilot_lan.toml`](config/goe_pilot_lan.toml) — pilot deployment for nodes on the same internal datacenter LAN (`use_tls = true`, `certificates/goe-ca.crt`).
 
 To target another central server, copy one of the files above and edit `superlink_address`, `use_tls`, and certificate paths. Setting `use_tls = false` displays an explicit unencrypted-traffic warning and should only be used for local testing.
 
@@ -22,6 +21,7 @@ To target another central server, copy one of the files above and edit `superlin
   - Inbound **TCP `9093`** *only* if submitting runs from another machine (keep localhost-only when running `run_federated.sh` on the central server).
   - Inbound **TCP `22`** *only* if remote clients connect via SSH tunnel.
 - **Files:** TLS certificates (`certificates/ca.crt`, `certificates/server.crt`, `certificates/server.key`) when `use_tls = true`. Private keys stay on the central server only.
+- **Memory & network:** `>= 2 GB` free RAM (`>= 4 GB` if also running a local client SuperNode); `>= 10 Mbps` symmetric bandwidth recommended for ~200k-SNP panels.
 - **Clock:** System clock synchronized via NTP (`<= 5s` skew between server and clients is enforced by Flower node authentication).
 
 ```bash
@@ -106,7 +106,7 @@ pkill -f "[f]lower-super"
   - Public Root CA certificate (`certificates/goe-ca.crt` is included in the repository for `goe_pilot`).
   - Tab-delimited genotype matrix (`.tsv` or `.tsv.gz`): **rows = SNPs/features** (identical feature IDs and exact same row order across all sites) and **columns = samples** (`0`/`1`/`2` dosages).
   - Writable output directory.
-- **Network:** `>= 5 Mbps` uplink recommended for genome-wide panels (~200k SNPs, `k=10`, ~17 MB/round).
+- **Memory & network:** `>= 2 GB` free RAM and `>= 10 Mbps` symmetric bandwidth (up & down) recommended for genome-wide panels (~200k SNPs, `k=10`, ~17 MB/round, keeping transfers below Flower's 30s heartbeat timeout).
 - **Clock:** System clock synchronized via NTP (`<= 5s` skew between server and clients is enforced by Flower node authentication).
 
 ### 2.1 Setup
@@ -169,7 +169,7 @@ Assign a unique integer `--partition-id` (`0`, `1`, `2`, ...) to each participat
   --output-dir ./FedPCA/output_dir
 ```
 
-*(For nodes on the same datacenter LAN, use `--config config/goe_pilot_lan.toml`. For SSH tunnel, pass `--superlink 127.0.0.1:19092`.)*
+*(For SSH tunnel, pass `--superlink 127.0.0.1:19092`.)*
 
 ### 2.4 Outputs & Stop Client Daemon
 

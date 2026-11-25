@@ -737,21 +737,6 @@ def test_deployment_configs_load_without_hardcoded_ips() -> None:
     assert "DEPLOY_USE_TLS: true" in res_pilot.stdout
     assert "goe-ca.crt" in res_pilot.stdout
 
-    res_pilot_lan = subprocess.run(
-        [
-            str(REPO_ROOT / ".venv" / "bin" / "python"),
-            str(REPO_ROOT / "scripts" / "deployment_config.py"),
-            "--config",
-            "config/goe_pilot_lan.toml",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        cwd=REPO_ROOT,
-    )
-    assert "DEPLOY_USE_TLS: true" in res_pilot_lan.stdout
-    assert "192.168.1.210:9092" in res_pilot_lan.stdout
-
     # Verify zero hardcoded central server IPs in scripts/
     for script_path in (REPO_ROOT / "scripts").glob("*"):
         if script_path.is_file():
