@@ -289,10 +289,10 @@ class FCFederatedPCA:
         print('ending orthogonalise_current')
 
 
-    def normalise_orthogonalised_matrix(self, global_eigenvector_norm):
+    def normalise_orthogonalised_matrix(self, global_eigenvector_norms):
         print('Normalising')
-        # get the last eigenvector norm
-        self.all_global_eigenvector_norms.append(global_eigenvector_norm)
+        # G = X^T H U has orthogonal columns by construction, only their norms are needed
+        self.all_global_eigenvector_norms = list(global_eigenvector_norms)
 
         # divide all elements through the respective vector norm.
         print(self.pca.G.shape)
@@ -398,6 +398,12 @@ class FCFederatedPCA:
         #self.out = {"LOCAL_EIGENVECTOR_NORM": float(self.local_eigenvector_norm), "ORTHONORMALISATION_DONE": self.orthonormalisation_done}
         return self.out
         
+    def compute_local_eigenvector_norms(self):
+        # squared norms of all columns of G; the square root is taken at the aggregator
+        self.local_eigenvector_norm = np.sum(self.pca.G * self.pca.G, axis=0)
+        self.out = {"LOCAL_EIGENVECTOR_NORM": self.local_eigenvector_norm}
+        return self.out
+
     def init_reduced(self):
         H_stack = np.concatenate(self.pca.H_list, axis=1)
         tempo_k = (H_stack.shape[1] - 1)

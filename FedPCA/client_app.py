@@ -335,11 +335,10 @@ def query(msg: Message, context: Context):
     #--------------------------------------------------------------------------------
     elif stage == "compute_final_h":
         u_global = msg.content["arrays"]["U_GLOBAL"].numpy()
-        current_vector = msg.content["config"]["CURRENT_VECTOR"]
         print("received U_GLOBAL", u_global.shape)
 
         pca_G = pca.project_u(u_global)
-        local_eigenvector_norm = pca.compute_local_eigenvector_norm(current_vector)
+        local_eigenvector_norm = pca.compute_local_eigenvector_norms()
 
         print("compute_final_h/project_u() stage finished") 
 
