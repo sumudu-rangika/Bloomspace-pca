@@ -366,14 +366,15 @@ class FCFederatedPCA:
 
     def calculate_local_vector_conorms(self, global_eigenvector_norm, current_vector):
         vector_conorms = []
-        if current_vector == 0:
-            self.all_global_eigenvector_norms = [global_eigenvector_norm]
-        else:
-            if len(self.all_global_eigenvector_norms) == current_vector:
-                self.all_global_eigenvector_norms.append(global_eigenvector_norm)
-            else:
-                self.all_global_eigenvector_norms[current_vector - 1] = global_eigenvector_norm
-         
+        # The norm received in round `current_vector` belongs to column
+        # current_vector - 1 (round 0 receives the norm of column 0), so store it
+        # in that slot. Appending shifted every norm by one column, which divided
+        # column j by the norm of column j-1 and wrote k+1 eigenvalues.
+        slot = max(current_vector - 1, 0)
+        self.all_global_eigenvector_norms = (
+            self.all_global_eigenvector_norms[:slot] + [global_eigenvector_norm]
+        )
+
         for cvi in range(current_vector):
             denom = self.all_global_eigenvector_norms[cvi] ** 2
             if denom == 0:
