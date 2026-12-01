@@ -35,6 +35,9 @@ num-components = 10
 n-iter = 5
 random-seed = 42
 log-transform = false
+# Scale each feature by sqrt(2p(1-p)) with p = mean/2 (PLINK 2 --pca genotype
+# standardisation) instead of the empirical standard deviation. Requires 0/1/2 dosages.
+plink-scaling = false
 
 secagg-mode = "basic" # "basic" or "off"
 

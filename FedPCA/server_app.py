@@ -34,6 +34,7 @@ class RunConfig(pydantic.BaseModel):
     n_iter: int = pydantic.Field(gt=0)
     random_seed: int
     log_transform: bool = True
+    plink_scaling: bool = False
     # centering_tolerance: float
     # h_orthonormality_tolerance: float
 
@@ -70,6 +71,8 @@ def main(grid: Grid, context: Context) -> None:
     print(f"[server] secure aggregation: mode={rc.secagg_mode!r}")
 
     aggregator = AggregatorFCFederatedPCA(k=k, n_iter=rc.n_iter)
+    aggregator.plink_scaling = rc.plink_scaling
+    print(f"PLINK scaling: {rc.plink_scaling}")
 
     #------------------------------------------------------------------------
     # // STEP 1: Feature validation (every site must share the same features)
