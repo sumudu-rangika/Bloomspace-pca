@@ -1,5 +1,6 @@
 # server_app.py
 
+import os
 import time
 from collections import UserDict
 from collections.abc import Iterable
@@ -146,6 +147,7 @@ def main(grid: Grid, context: Context) -> None:
     #------------------------------------------------------------------------------
     print("Server initializes a random global H matrix .....")
 
+    os.environ["SVDS_RANDOM_STATE"] = str(rc.random_seed)
     np.random.seed(rc.random_seed)
     H_global = np.random.randn(n_features, k).astype(np.float64)
     
@@ -300,24 +302,35 @@ def main(grid: Grid, context: Context) -> None:
 
 def wait_for_exactly_n_clients(grid: Grid, expected_clients: int) -> list[int]:
     """Wait until all expected sites are connected; never sample clients."""
+    timeout_sec = float(os.environ.get("FEDPCA_CLIENT_WAIT_TIMEOUT", "0"))
+    start_time = time.time()
     node_ids: list[int] = []
+
     while len(node_ids) < expected_clients:
         node_ids = list(grid.get_node_ids())
         if len(node_ids) < expected_clients:
+            elapsed = time.time() - start_time
+            if timeout_sec > 0 and elapsed >= timeout_sec:
+                raise TimeoutError(
+                    f"Timed out after {elapsed:.1f}s waiting for {expected_clients} clients. "
+                    f"Connected nodes ({len(node_ids)}): {node_ids}"
+                )
             log(
                 INFO,
-                "Waiting for clients: %s/%s connected",
+                "Waiting for clients: %s/%s connected (elapsed: %.1fs, nodes: %s)",
                 len(node_ids),
                 expected_clients,
+                elapsed,
+                node_ids,
             )
             time.sleep(2)
 
     if len(node_ids) != expected_clients:
         raise RuntimeError(
             f"Expected exactly {expected_clients} clients, "
-            f"but found {len(node_ids)}"
+            f"but found {len(node_ids)}: {node_ids}"
         )
-    log(INFO, "All %s expected clients are connected", expected_clients)
+    log(INFO, "All %s expected clients are connected: %s", expected_clients, node_ids)
     return node_ids
 
 

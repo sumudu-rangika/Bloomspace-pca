@@ -17,6 +17,12 @@ data/plink_run/*
 FedPCA/output_dir*
 /bin/
 /plots/
+/certificates/*
+/.flwr_home/
+*.key
+*.crt
+*.pem
+!certificates/goe-ca.crt
 
 ### Python ###
 # Byte-compiled / optimized / DLL files

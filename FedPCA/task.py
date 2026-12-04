@@ -1,13 +1,9 @@
 from pathlib import Path
+from typing import Optional, Union
 import pandas as pd
 from .TabData import TabData
 
 DATASETS = [
-#    Path("/PROJECTS/GOE/TGP_HGDP/testData_1transposed.tsv.gz"),
-#    Path("/PROJECTS/GOE/TGP_HGDP/testData_2transposed.tsv.gz"),
-#    Path("/PROJECTS/GOE/TGP_HGDP/testData_3transposed.tsv.gz"),
-#    Path("/PROJECTS/GOE/TGP_HGDP/testData_4transposed.tsv.gz"),
-
     "testData_1transposed.tsv.gz",
     "testData_2transposed.tsv.gz",
     "testData_3transposed.tsv.gz",
@@ -15,33 +11,46 @@ DATASETS = [
 ]
 
 
-def load_dataset(partition_id: int, data_dir: str | Path):
+def load_dataset(
+    partition_id: int,
+    data_dir: Union[str, Path],
+    data_file: Optional[Union[str, Path]] = None,
+):
+    """Load a client genotype dataset from a directory, filename, or file path."""
     print("partition_id =", partition_id)
-    print("number of datasets =", len(DATASETS))
-    if partition_id < 0 or partition_id >= len(DATASETS):
-        raise ValueError(
+
+    if data_file:
+        candidate = Path(data_file)
+        if candidate.is_absolute() or candidate.exists():
+            dataset_path = candidate
+        else:
+            dataset_path = Path(data_dir) / candidate
+    elif Path(data_dir).is_file():
+        dataset_path = Path(data_dir)
+    else:
+        print("number of datasets =", len(DATASETS))
+        if partition_id < 0 or partition_id >= len(DATASETS):
+            raise ValueError(
                 f"Invalid partition_id {partition_id}. "
                 f"Available partition IDs: 0-{len(DATASETS)-1}"
-                #f"partition_id {partition_id} exceeds available datasets {len(DATASETS)}"
-        )
-
-    dataset_path = Path(data_dir) / DATASETS[partition_id]
+            )
+        dataset_path = Path(data_dir) / DATASETS[partition_id]
 
     print(
         f"Loading dataset for partition {partition_id}: "
         f"{dataset_path}"
     )
-    
+
+    if not dataset_path.exists():
+        raise FileNotFoundError(f"Dataset file not found: {dataset_path}")
+
     df = pd.read_csv(
-        #DATASETS[partition_id],
         dataset_path,
         sep="\t",
         index_col=0,
-        compression="gzip",
     )
 
     tabdata = TabData.from_file(
-        #filename=DATASETS[partition_id],
         filename=dataset_path,
         header=0,
         index=0,
@@ -55,6 +64,5 @@ def load_dataset(partition_id: int, data_dir: str | Path):
         f"df shape={df.shape}, "
         f"TabData shape={tabdata.data.shape}"
     )
-
 
     return df, tabdata
