@@ -35,6 +35,7 @@ class RunConfig(pydantic.BaseModel):
     n_iter: int = pydantic.Field(gt=0)
     random_seed: int
     log_transform: bool = True
+    plink_scaling: bool = False
     # centering_tolerance: float
     # h_orthonormality_tolerance: float
 
@@ -71,6 +72,8 @@ def main(grid: Grid, context: Context) -> None:
     print(f"[server] secure aggregation: mode={rc.secagg_mode!r}")
 
     aggregator = AggregatorFCFederatedPCA(k=k, n_iter=rc.n_iter)
+    aggregator.plink_scaling = rc.plink_scaling
+    print(f"PLINK scaling: {rc.plink_scaling}")
 
     #------------------------------------------------------------------------
     # // STEP 1: Feature validation (every site must share the same features)
@@ -188,61 +191,16 @@ def main(grid: Grid, context: Context) -> None:
     print("Finished SVD; Broadcasting u to clients...")
     
     # // Send u_global result to all clients and wait for all client responses 
-    #-----------------------------------------
-    # // STEP 7: Starts Gram-Schmidt Algorithm 
-    #-----------------------------------------
-    
-    #----------------------------------------
-    # // Perform aggregarte eigenvector norms
-    #----------------------------------------  
-    #current_vector = 0
-    current_vector = 0
+    #-----------------------------------------------------------------
+    # // STEP 7: Aggregate column norms of G (no Gram-Schmidt needed:
+    # // G = X^T H U has orthogonal columns by construction)
+    #-----------------------------------------------------------------
     norm_sum = aggregate(
         "pca::compute_final_h",
         arrays={"U_GLOBAL": u_global},
-        config={"CURRENT_VECTOR": current_vector},
         clipping_range=rc.secagg_clipping_range_gram_schmidt,
     )
-    global_eigenvector_norm, orthonormalisation_done = aggregator.aggregate_eigenvector_norms([norm_sum])
-    
-    while not orthonormalisation_done:
-        stage = "pca::compute_local_conorm"
-        print("Processing vector:", current_vector)
-        
-        #------------------------------------
-        # // Perform aggregarte local_conorms 
-        #------------------------------------
-        conorm_sum = aggregate(
-            stage,
-            arrays={"GLOBAL_EIGENVECTOR_NORM": global_eigenvector_norm},
-            config={"CURRENT_VECTOR": current_vector},
-            clipping_range=rc.secagg_clipping_range_gram_schmidt,
-        )
-        global_conorms = aggregator.aggregate_conorms([conorm_sum])
-        #current_vector = current_vector + 1
-        
-        # // Send global_conorms to all clients and wait for all client responses
-        norm_sum = aggregate(
-            "pca::compute_local_norm",
-            arrays={"GLOBAL_CONORMS": global_conorms},
-            config={"CURRENT_VECTOR": current_vector},
-            clipping_range=rc.secagg_clipping_range_gram_schmidt,
-        )
-        #---------------------------------
-        # // Perform aggregate local norms
-        #--------------------------------- 
-        global_eigenvector_norm, orthonormalisation_done = aggregator.aggregate_eigenvector_norms([norm_sum])
-
-        current_vector += 1
-
-        print("Next current_vector:", current_vector)
-        if current_vector >= k:
-            orthonormalisation_done = True
-            print("All eigenvectors processed.")
-            print("current_vector:", current_vector, "k:", k)
-        else:
-            orthonormalisation_done = False
-            print("More eigenvectors remain.")
+    global_eigenvector_norm, _ = aggregator.aggregate_eigenvector_norms([norm_sum])
 
     stage = "pca::normalise_g_upgate_h"
     h_sum = aggregate(

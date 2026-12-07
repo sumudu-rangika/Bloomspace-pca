@@ -85,6 +85,7 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         print('SUMS')
         data_print(my_sums)
         print("TOTAL_SAMPLES:", my_samples)
+        self.means = my_sums
         self.out = {"MEANS" : my_sums }
         self.number_of_samples = my_samples
         #return self.out, self.number_of_samples
@@ -103,7 +104,13 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         #variances = my_ssq/(val_per_row)
         
         variances = my_ssq / (self.total_samples - 1)
-        my_ssq = np.sqrt(variances)
+        if getattr(self, "plink_scaling", False):
+            # PLINK 2 --pca standardisation for 0/1/2 dosages: the mean is 2p, so
+            # scale by the binomial standard deviation sqrt(2p(1-p)).
+            p = self.means / 2.0
+            my_ssq = np.sqrt(np.clip(2.0 * p * (1.0 - p), 0.0, None))
+        else:
+            my_ssq = np.sqrt(variances)
         self.std = my_ssq
         #print('STD')
         #print(self.std)

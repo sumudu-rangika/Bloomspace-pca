@@ -289,10 +289,10 @@ class FCFederatedPCA:
         print('ending orthogonalise_current')
 
 
-    def normalise_orthogonalised_matrix(self, global_eigenvector_norm):
+    def normalise_orthogonalised_matrix(self, global_eigenvector_norms):
         print('Normalising')
-        # get the last eigenvector norm
-        self.all_global_eigenvector_norms.append(global_eigenvector_norm)
+        # G = X^T H U has orthogonal columns by construction, only their norms are needed
+        self.all_global_eigenvector_norms = list(global_eigenvector_norms)
 
         # divide all elements through the respective vector norm.
         print(self.pca.G.shape)
@@ -366,14 +366,15 @@ class FCFederatedPCA:
 
     def calculate_local_vector_conorms(self, global_eigenvector_norm, current_vector):
         vector_conorms = []
-        if current_vector == 0:
-            self.all_global_eigenvector_norms = [global_eigenvector_norm]
-        else:
-            if len(self.all_global_eigenvector_norms) == current_vector:
-                self.all_global_eigenvector_norms.append(global_eigenvector_norm)
-            else:
-                self.all_global_eigenvector_norms[current_vector - 1] = global_eigenvector_norm
-         
+        # The norm received in round `current_vector` belongs to column
+        # current_vector - 1 (round 0 receives the norm of column 0), so store it
+        # in that slot. Appending shifted every norm by one column, which divided
+        # column j by the norm of column j-1 and wrote k+1 eigenvalues.
+        slot = max(current_vector - 1, 0)
+        self.all_global_eigenvector_norms = (
+            self.all_global_eigenvector_norms[:slot] + [global_eigenvector_norm]
+        )
+
         for cvi in range(current_vector):
             denom = self.all_global_eigenvector_norms[cvi] ** 2
             if denom == 0:
@@ -398,6 +399,12 @@ class FCFederatedPCA:
         #self.out = {"LOCAL_EIGENVECTOR_NORM": float(self.local_eigenvector_norm), "ORTHONORMALISATION_DONE": self.orthonormalisation_done}
         return self.out
         
+    def compute_local_eigenvector_norms(self):
+        # squared norms of all columns of G; the square root is taken at the aggregator
+        self.local_eigenvector_norm = np.sum(self.pca.G * self.pca.G, axis=0)
+        self.out = {"LOCAL_EIGENVECTOR_NORM": self.local_eigenvector_norm}
+        return self.out
+
     def init_reduced(self):
         """Project scaled data onto an orthonormal basis of H_list.
 
