@@ -302,11 +302,8 @@ def query(msg: Message, context: Context):
     # // Preprocessing - read input files & collect metadata
     #-------------------------------------------------------
     if stage == "check_row_names":
-        result = pca.read_input_files(pca.tabdata)
-        arrays = {
-            "SAMPLE_COUNT": result["SAMPLE_COUNT"],
-            "NAN": result["NAN"],
-        }
+        result = pca.read_input_files(pca.tabdata, plink_scaling=config["plink_scaling"])
+        arrays = {"SAMPLE_COUNT": result["SAMPLE_COUNT"]}
         metadata = {
             "feature_hash": hash_feature_index(pca.df),
             "n_features": int(pca.df.shape[0]),
@@ -325,9 +322,8 @@ def query(msg: Message, context: Context):
     # // Preprocessing - compute mean for each feature across samples 
     #----------------------------------------------------------------
     elif stage == "compute_means":
-        local_sums = pca.compute_sums()
-	
-        #"col_count": col_count,
+        limit = config.get(secagg.SECAGG_CLIPING_RANGE)
+        local_sums = pca.compute_sums(clipping_range=limit)
         save_pca_state(context, pca)
         return reply(arrays={"local_sums": local_sums})
     
@@ -336,7 +332,8 @@ def query(msg: Message, context: Context):
     #-----------------------------------------------------------------------
     elif stage == "compute_std":
         global_mean = msg.content["arrays"]["GLOBAL_MEAN"].numpy()
-        result = pca.compute_sum_of_squares(global_mean)
+        limit = config.get(secagg.SECAGG_CLIPING_RANGE)
+        result = pca.compute_sum_of_squares(global_mean, clipping_range=limit)
 
         sum_of_sqrs = result["SUM_OF_SQUARES"]
         save_pca_state(context, pca)
