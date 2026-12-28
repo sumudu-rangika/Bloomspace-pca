@@ -118,23 +118,23 @@ class FCFederatedPCA:
 #        self.max_nan_fraction = config.max_nan_fraction
 
 
-    def read_input_files(self, tabdata):
+    def read_input_files(self, tabdata, plink_scaling=False):
         self.progress = 0.1
-        self.tabdata = tabdata 
-        #self.tabdata = TabData.from_file(self.input_file, header=self.has_colnames,
-        #                                 index=self.has_rownames, sep=self.sep)
-
+        self.tabdata = tabdata
+        values = np.asarray(tabdata.scaled, dtype=np.float64)
+        if np.isinf(values).any():
+            raise ValueError("Infinite input: use NaN for missing observations")
+        if plink_scaling:
+            if self.log_transform or (values < 0).any() or (values > 2).any():
+                raise ValueError("PLINK scaling requires untransformed dosages in [0, 2]")
         if self.log_transform:
-            print("Log Transform performed")
-            self.tabdata.scaled = np.log2(self.tabdata.scaled + 1)
-       
-        nans = np.sum(np.isnan(self.tabdata.scaled), axis=1)
-        infs = np.sum(np.isinf(self.tabdata.scaled), axis=1)
-        isneginf = np.sum(np.isneginf(self.tabdata.scaled), axis=1)
-        nans = np.sum([nans, isneginf, infs], axis=0)
-        self.out = {"ROW_NAMES" : self.tabdata.rows, "SAMPLE_COUNT": self.tabdata.col_count, "NAN": nans}
+            if (values <= -1).any():
+                raise ValueError("log2(x + 1) requires observed values greater than -1")
+            values = np.log2(values + 1)
+        self.tabdata.scaled = values
+        self.out = {"ROW_NAMES": tabdata.rows, "SAMPLE_COUNT": tabdata.col_count}
         return self.out
-    
+
     def set_data(self, df):
         self.tabdata = df
 
@@ -178,58 +178,56 @@ class FCFederatedPCA:
         self.tabdata.row_count = len(self.tabdata.rows)
 
 
-    def compute_sums(self):
-        self.sums = np.nansum(self.tabdata.scaled, axis=1)
-        self.out = {"SUMS": self.sums, "SAMPLE_COUNT": self.tabdata.col_count}
-        
-        return (
-                self.sums
-                #self.tabdata.col_count
-        )        
+    @staticmethod
+    def _check_statistic(values, clipping_range):
+        if not np.isfinite(values).all():
+            raise ValueError("Non-finite preprocessing statistic")
+        if clipping_range is not None:
+            if not np.isfinite(clipping_range) or clipping_range <= 0:
+                raise ValueError("Invalid preprocessing clipping range")
+            if (np.abs(values) > clipping_range).any():
+                raise ValueError("Preprocessing statistic exceeds the configured clipping range")
 
-    def compute_sum_of_squares(self, global_mean):
-        print("global_mean shape:", global_mean.shape)
-        print("global_mean size:", global_mean.size)
-        print("global_mean ndim:", global_mean.ndim)
-        
-        #self.means = global_mean.reshape((-1, 1))
-        self.means = global_mean.reshape((len(global_mean),1))
-        print(self.means.shape)
-        self.sos = np.nansum(np.square(self.tabdata.scaled-self.means), axis=1)
-        self.out = {"SUM_OF_SQUARES": self.sos.flatten()}
-        return self.out        
+    def compute_sums(self, clipping_range=None):
+        """Aggregate sums and observed counts together in the existing mean round."""
+        x = self.tabdata.scaled
+        stats = np.stack((np.nansum(x, axis=1), x.shape[1] - np.isnan(x).sum(axis=1)))
+        self._check_statistic(stats, clipping_range)
+        return stats
+
+    def compute_sum_of_squares(self, global_mean, clipping_range=None):
+        if global_mean.shape != (self.tabdata.scaled.shape[0],) or not np.isfinite(global_mean).all():
+            raise ValueError("Invalid global mean vector")
+        self.means = global_mean[:, None]
+        centered = self.tabdata.scaled - self.means
+        np.square(centered, out=centered)
+        ss = np.nansum(centered, axis=1)
+        self._check_statistic(ss, clipping_range)
+        return {"SUM_OF_SQUARES": ss}
 
     def apply_scaling(self, incoming, highly_variable=True):
-        self.std = incoming["STDS"].reshape((len(incoming["STDS"]),1))
-        self.variances = incoming["VARIANCES"]
-        remove = incoming["REMOVE"] # remove due to 0
-        select = incoming["SELECT"] # select due to highly var
-        # for row in range(self.tabdata.scaled.shape[0]):
-        #     self.tabdata.scaled[row, :]= self.tabdata.scaled[row, :]- self.means[row,0]
-        if self.center:
-            self.tabdata.scaled = np.subtract(self.tabdata.scaled,self.means)
+        # Subset before division. Keep all saved statistics and SNP IDs in PCA order.
+        select = incoming["SELECT"]
+        if not highly_variable:
+            select = np.delete(np.arange(len(self.means)), incoming["REMOVE"])
+        self.means = self.means[select]
+        self.std = incoming["STDS"][select, None]
+        self.variances = incoming["VARIANCES"][select]
+        if not np.isfinite(self.std).all() or (self.std <= 0).any():
+            raise ValueError("Selected features must have positive finite scales")
 
-        # self.tabdata.scaled = np.delete(self.tabdata.scaled, remove)
-        # self.tabdata.rows = np.delete(self.tabdata.rows, remove)
+        x = self.tabdata.scaled[select, :]
+        np.copyto(x, self.means, where=np.isnan(x))
+        if self.center:
+            x -= self.means
         if self.unit_variance:
-            self.tabdata.scaled = self.tabdata.scaled/self.std
-
-        if self.center:
-            # impute. After centering, the mean should be 0, so this effectively mean imputation
-            self.tabdata.scaled = np.nan_to_num(self.tabdata.scaled, nan=0, posinf=0, neginf=0)
-        else:
-            # impute
-            self.tabdata.scaled = np.where(np.isnan(self.tabdata.scaled), self.means, self.tabdata.scaled)
-
-        #print(select)
-        #print(remove)
-        if highly_variable:
-
-            self.tabdata.scaled = self.tabdata.scaled[select, :]
-            self.tabdata.rows = self.tabdata.rows[select]
-            print('Selected')
-        return self.tabdata.scaled.shape[0]
-
+            x /= self.std
+        if not np.isfinite(x).all():
+            raise ValueError("Non-finite values after preprocessing")
+        self.tabdata.scaled = x
+        self.tabdata.rows = self.tabdata.rows[select]
+        self.tabdata.row_count = len(select)
+        return len(select)
 
     def update_h(self, H_global, stage):
         #print("DEBUG self.pca:", self.pca)

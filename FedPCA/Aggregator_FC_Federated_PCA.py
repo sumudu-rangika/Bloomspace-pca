@@ -71,70 +71,52 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         print('[API] [COORDINATOR] row names identified!')
 
     def compute_means(self, local_sums):
-        data_print(local_sums)
-        my_sums = []
-        my_samples = self.total_samples
-        for local_sum in local_sums:
-            my_sums.append(local_sum)
-    
-        my_sums = np.stack(my_sums)
-        my_sums = np.nansum(my_sums, axis=0)
-
-        my_sums = my_sums / my_samples
-        #my_sums = my_sums/self.values_per_row
-        print('SUMS')
-        data_print(my_sums)
-        print("TOTAL_SAMPLES:", my_samples)
-        self.means = my_sums
-        self.out = {"MEANS" : my_sums }
-        self.number_of_samples = my_samples
-        #return self.out, self.number_of_samples
+        """Use the pooled observed count for each row, not the cohort size."""
+        stats = np.sum(local_sums, axis=0, dtype=np.float64)
+        if stats.ndim != 2 or stats.shape[0] != 2 or not np.isfinite(stats).all():
+            raise ValueError("Expected finite per-feature sums and observed counts")
+        sums, counts = stats
+        # Aggregated integer counts can have small floating-point roundoff.
+        observed = np.rint(counts)
+        if (not np.allclose(counts, observed, atol=1e-6, rtol=0)
+                or (observed < 0).any() or (observed > self.total_samples).any()):
+            raise ValueError("Invalid aggregated observed counts")
+        self.values_per_row = observed.astype(np.int64)
+        # All-missing rows get a finite placeholder and are excluded before PCA.
+        self.means = np.divide(sums, observed, out=np.zeros_like(sums), where=observed > 0)
+        self.number_of_samples = self.total_samples
+        self.out = {"MEANS": self.means}
         return self.out
 
-    def compute_std(self, sum_of_sqrs):
-        my_ssq  = []
-        for s in sum_of_sqrs:
-            data_print(s)
-            my_ssq.append(s)
-        my_ssq = np.stack(my_ssq)
-        my_ssq = np.nansum(my_ssq, axis=0)
-        #print('COMPUTE STD')
-        #print(my_ssq)
-        #val_per_row = [v-1 for v in self.values_per_row]
-        #variances = my_ssq/(val_per_row)
-        
-        variances = my_ssq / (self.total_samples - 1)
+    def compute_std(self, sum_of_sqrs, roundoff=0.0):
+        ss = np.sum(sum_of_sqrs, axis=0, dtype=np.float64)
+        n = self.values_per_row
+        if ss.shape != n.shape or not np.isfinite(ss).all() or (ss < -roundoff).any():
+            raise ValueError("Invalid aggregated sums of squared deviations")
+
+        # A constant row can have a tiny nonzero sum of squares after rounding.
+        eps = np.finfo(np.float64).eps
+        floor = n * (8 * eps * np.maximum(1, np.abs(self.means))) ** 2
+        variable = (n > 1) & (ss > np.maximum(floor, roundoff))
+        variances = np.divide(ss, n - 1, out=np.zeros_like(ss), where=variable)
         if getattr(self, "plink_scaling", False):
-            # PLINK 2 --pca standardisation for 0/1/2 dosages: the mean is 2p, so
-            # scale by the binomial standard deviation sqrt(2p(1-p)).
             p = self.means / 2.0
-            my_ssq = np.sqrt(np.clip(2.0 * p * (1.0 - p), 0.0, None))
+            if np.any(variable & ((p <= 0) | (p >= 1))):
+                raise ValueError("Invalid allele frequency for a variable feature")
+            self.std = np.sqrt(np.where(variable, 2 * p * (1 - p), 0.0))
         else:
-            my_ssq = np.sqrt(variances)
-        self.std = my_ssq
-        #print('STD')
-        #print(self.std)
+            self.std = np.sqrt(variances)
 
+        # Preserve the existing four-decimal ranking and index tie-break.
+        keep = np.flatnonzero(variable)
+        order = np.lexsort((keep, -np.round(self.std[keep], 4)))
+        select = keep[order]
         if self.perc_highly_var is not None:
-            #hv = int(np.floor(self.tabdata.scaled.shape[0] * self.perc_highly_var))
-            hv = int(np.floor(len(self.std) * self.perc_highly_var))
-        else:
-            # select all genes
-            #hv = self.tabdata.scaled.shape[0]
-            hv = len(self.std)
-
-        remove = np.where(self.std.flatten()==0)[0]
-        # Round to 4 decimals to eliminate SecAgg quantization jitter, break ties by feature index
-        stds_rounded = np.round(self.std.flatten(), decimals=4)
-        select = np.lexsort((np.arange(len(stds_rounded)), -stds_rounded))[:hv]
-
-        #REM = self.tabdata.rows[remove]
-        #SEL = self.tabdata.rows[select]
-        #print(select)
-        #print(SEL)
-        #print(remove)
-        #print(REM)
-        self.out = {"STDS" : self.std, "SELECT": select, "REMOVE": remove, "VARIANCES": variances}
+            select = select[:int(np.floor(len(select) * self.perc_highly_var))]
+        if not len(select):
+            raise ValueError("No variable features with at least two observations remain")
+        self.out = {"STDS": self.std, "SELECT": select,
+                    "REMOVE": np.flatnonzero(~variable), "VARIANCES": variances}
         return self.out
 
     def compute_h_local_g(self):

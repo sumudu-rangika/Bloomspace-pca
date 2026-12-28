@@ -64,6 +64,8 @@ def main(grid: Grid, context: Context) -> None:
 
     rc = RunConfig(**context.run_config)
     k = rc.num_components
+    if rc.plink_scaling and rc.log_transform:
+        raise ValueError("PLINK scaling requires log-transform=false")
 
     # TODO: this all_node_ids looks problematic (not anyone can be part of federation rounds)
     all_node_ids = wait_for_exactly_n_clients(grid, rc.expected_clients)
@@ -85,33 +87,21 @@ def main(grid: Grid, context: Context) -> None:
             "k": k,
             "n_iter": rc.n_iter,
             "log_transform": rc.log_transform,
+            "plink_scaling": rc.plink_scaling,
             "random_seed": rc.random_seed,
         },
     )
 
     n_features = validate_feature_alignment(replies, rc.expected_clients)
-    total_samples = 0
-    #nans = []
-    for reply in replies:
-        sample_count = reply.content["arrays"]["SAMPLE_COUNT"].numpy()
-        #nan = reply.content["arrays"]["NAN"].numpy()
+    aggregator.total_samples = sum(
+        int(reply.content["arrays"]["SAMPLE_COUNT"].numpy().item()) for reply in replies
+    )
 
-        total_samples += np.sum(sample_count)
-        #nans.append(nan)
-
-    #assign total_samples parameter to aggregator
-    aggregator.total_samples = total_samples
-
-    print("Received results from clients:", len(replies))
-    #print(nans)
-    print(total_samples)
-
-    #---------------------------------------------
-    # // STEP 2: Federated global mean calculation
-    #---------------------------------------------
-    #Receive local feature sums from clients, aggregate and broadcast global feature means to all clients 
-    sum_x = aggregate("pca::compute_means", clipping_range=rc.secagg_clipping_range_mean)
-    global_mean = aggregator.compute_means([sum_x])["MEANS"]
+    # Send the sums and counts through the same aggregation, not as client metadata.
+    stats = aggregate("pca::compute_means", clipping_range=rc.secagg_clipping_range_mean)
+    if stats.shape != (2, n_features):
+        raise ValueError("Expected one sum and one observed count per aligned feature")
+    global_mean = aggregator.compute_means([stats])["MEANS"]
 
     log(
         INFO,
@@ -129,7 +119,15 @@ def main(grid: Grid, context: Context) -> None:
         arrays={"GLOBAL_MEAN": global_mean},
         clipping_range=rc.secagg_clipping_range_var,
     )
-    aggregate_results = aggregator.compute_std([sqrs_sums])
+    # Ignore tiny offsets around zero after decoding aggregated squared deviations.
+    roundoff = 0.0
+    if rc.secagg_mode == "basic":
+        roundoff = 16 * np.finfo(np.float64).eps * rc.expected_clients * rc.secagg_clipping_range_var
+    aggregate_results = aggregator.compute_std([sqrs_sums], roundoff=roundoff)
+    n_features = len(aggregate_results["SELECT"])
+    # The history basis drops one dimension and the reduced svds needs k < width.
+    if n_features < k + 2:
+        raise ValueError(f"Only {n_features} variable features; need at least {k + 2} for k={k}")
 
     #----------------------------------------------------------------------------
     # // STEP 4: Broadcast aggregate sum_of_sqrs to all clients for apply scaling
@@ -139,11 +137,13 @@ def main(grid: Grid, context: Context) -> None:
         arrays=aggregate_results,
     )
 
-    tabdata_scaled_shapes = []
+    if len(replies) != rc.expected_clients:
+        raise RuntimeError("Not all clients confirmed preprocessing")
     for reply in replies:
-        tabdata_scaled_shape = reply.content["arrays"]["tabdata_scaled_shape"].numpy()
-        tabdata_scaled_shapes.append(tabdata_scaled_shape)
-    print("tabdata_scaled_shapes:", tabdata_scaled_shapes)
+        count = reply.content["arrays"]["tabdata_scaled_shape"].numpy().item()
+        if count != n_features:
+            raise RuntimeError("Client feature count disagrees with global selection")
+    log(INFO, "Preprocessing retained %s aligned variable features", n_features)
 
     #------------------------------------------------------------------------------
     # // STEP 5: Start power iteration; Server generates initial random H matrix
