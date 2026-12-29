@@ -461,44 +461,14 @@ def query(msg: Message, context: Context):
         save_pca_state(context, pca)
         return reply(arrays={"H_LOCAL": h_local["H_LOCAL"]})
     
-    #-----------------------
-    # // compute projections
-    #----------------------- 
-    elif stage == "get_h_and_compute_projections":
-        global_H_matrix = msg.content["arrays"]["H_GLOBAL"].numpy()
-        pca.save_h(global_H_matrix)
-        projections = pca.compute_projections()
-
-        save_pca_state(context, pca)
-        return reply(arrays={"PROJECTIONS": projections}, mask=False)
-
-    #---------------------
-    # // share projections 
-    #---------------------
-    elif stage == "share_projections":
-        final = msg.content["arrays"]["PROJECTIONS"].numpy()
-
-        #save local projections
-        pca.save_projections(final)
-
-        #save global projections
-        #pca.pca.projections = final
-        #pca.pca.save_projections(
-        #pca.projection_file + ".all",
-        #sep=str(pca.output_delimiter)
-        #)
-
-        #save remaining pca results
-        #pca.save_explained_variance()
+    # The previous round already aggregated X_s @ G_s. Do not send it again.
+    elif stage == "finalize_local":
+        pca.save_h(msg.content["arrays"]["H_GLOBAL"].numpy())
+        pca.save_local_projections()
         pca.save_pca()
         pca.save_scaled_data()
-        pca.save_logs()
-        # pca.copy_input_to_output()
-
-        #tell server that this client finished
         save_pca_state(context, pca)
         return reply(metrics={"FINISHED": 1.0})
-
 
     else:
         raise ValueError(f"Unknown stage {stage}")

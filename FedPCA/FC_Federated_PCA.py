@@ -77,6 +77,9 @@ class FCFederatedPCA:
          os.makedirs(self.output_dir, exist_ok=True)
 
          self.projection_file = os.path.join(self.output_dir, "projections.csv")
+         if os.path.lexists(self.projection_file + ".all"):
+             raise FileExistsError("Found legacy projections.csv.all; use a fresh output directory")
+         self.pc_scores_file = os.path.join(self.output_dir, "pc_scores.csv")
          self.left_eigenvector_file = os.path.join(self.output_dir, "left_eigenvector.csv")
          self.right_eigenvector_file = os.path.join(self.output_dir, "right_eigenvector.csv")
          self.eigenvalue_file = os.path.join(self.output_dir, "eigenvalue.csv")
@@ -314,35 +317,24 @@ class FCFederatedPCA:
         print('End normalising')
 
 
-    def compute_projections(self):
-        self.pca.projections = np.dot(self.tabdata.scaled, self.pca.G)
-        print(self.pca.projections.shape)
-        #if self.subsample:
-        #    cov = np.cov(self.pca.projections.T)
-        #    print(cov.shape)
-        #    mean = np.nanmean(self.pca.projections, axis=0)
-        #    print(mean.shape)
-        #    fake_data = np.random.multivariate_normal(mean = mean, cov = cov, size=self.pca.projections.shape[0])
-        #   print(fake_data.shape)
-        #   self.out = {COParams.PROJECTIONS.n: fake_data}
-        #else:
-        #    self.out = {COParams.PROJECTIONS.n: self.pca.projections}
+    def save_local_projections(self):
+        """Keep the per-feature contribution and per-sample scores on this client."""
+        x, h, g = self.tabdata.scaled, self.pca.H, self.pca.G
+        if (x.ndim != 2 or h.ndim != 2 or g.ndim != 2 or h.shape[1] == 0
+                or h.shape[0] != x.shape[0] or g.shape != (x.shape[1], h.shape[1])):
+            raise ValueError("Incompatible scaled data, SNP loading or sample vector shapes")
 
-        print("scaled:", self.tabdata.scaled.shape)
-        print("G:", self.pca.G.shape)
-        print("projection:", self.pca.projections.shape)
-        return self.pca.projections
-    
+        # Use the final saved H, including its QR signs, not an assumed G * sigma.
+        scores = x.T @ h
+        self.pca.projections = x @ g  # legacy local diagnostic for compare_to_centralised.py
+        if not np.isfinite(scores).all() or not np.isfinite(self.pca.projections).all():
+            raise ValueError("Non-finite local projections or PC scores")
 
-    def save_projections(self, incoming=None):
-        # Save local clear text projections
-        self.pca.save_projections(self.projection_file, sep=str(self.output_delimiter))
-        # save global sampled projections
-
-        if incoming is not None:
-            #self.pca.projections = incoming[COParams.PROJECTIONS.n]
-            self.pca.projections = incoming
-            self.pca.save_projections(self.projection_file+'.all', sep=str(self.output_delimiter))
+        self.pca.save_projections(self.projection_file, sep=self.output_delimiter)
+        pd.DataFrame(
+            scores, index=self.tabdata.columns,
+            columns=[f"PC{i + 1}" for i in range(scores.shape[1])],
+        ).to_csv(self.pc_scores_file, sep=self.output_delimiter)
 
     def save_explained_variance(self):
         varex = sh.variance_explained(eigenvalues=self.pca.S, variances=self.variances)

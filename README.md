@@ -45,3 +45,20 @@ Run the simulation and verify that outputs match:
 ```bash
 ./test.sh
 ```
+
+### Local PCA outputs
+
+Use the same app version at every site and a fresh output directory. With
+standardized data `X_s` (SNPs × local samples), final global SNP loadings `H`
+and local sample eigenvectors `G_s`, each client writes tab-separated files:
+
+- `pc_scores.csv`: `X_s.T @ H`, one row per local sample in input order,
+  columns PC1, PC2, … . The signs follow the saved `left_eigenvector.csv`.
+- `projections.csv`: `X_s @ G_s`, one row per SNP. This is the existing
+  contribution used by `compare_to_centralised.py`, not individual scores.
+
+The existing aggregation of `X_s @ G_s` still uses the selected mode (`off`
+or `basic`). After receiving `H`, clients acknowledge completion without
+returning either output matrix. There is no longer a `projections.csv.all`
+broadcast or file. Existing files are not removed; choose a different output
+directory if an older run left that file behind.
