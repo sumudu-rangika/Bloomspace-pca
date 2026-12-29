@@ -20,7 +20,6 @@ SHARED_FILES=(
     stds_file.csv
     eigenvalue.csv
     left_eigenvector.csv
-    projections.csv.all
 )
 
 UNIQUE_FILES=(
@@ -28,6 +27,14 @@ UNIQUE_FILES=(
     right_eigenvector.csv
     projections.csv
 )
+
+# Older expected_output fixtures have no pc_scores.csv.
+for d in "$OUTPUT_DIR/client_0" "$OUTPUT_DIR/client_1"; do
+    [[ -s "$d/pc_scores.csv" && ! -e "$d/projections.csv.all" ]] || {
+        echo "Missing local PC scores or unexpected shared projections: $d"
+        exit 1
+    }
+done
 
 echo "=== 1. Shared Global Outputs ==="
 for f in "${SHARED_FILES[@]}"; do

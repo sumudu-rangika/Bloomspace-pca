@@ -18,7 +18,6 @@ import pydantic
 from .grid_utils import Broadcast
 from .FC_Federated_PCA import FCFederatedPCA
 from .Aggregator_FC_Federated_PCA import AggregatorFCFederatedPCA
-from .utils import data_print
 from .secagg import SecureSum
 
 app = ServerApp()
@@ -56,8 +55,8 @@ def main(grid: Grid, context: Context) -> None:
      - initializes preprocessing, a randon H marix (n_featurs x k), broadcast it to all clients,
      - iteratively aggregates updated client H matrices and sends the aggregated H to all clients,
      - generates reduced covariance matrices,
-     - performs Federated Gram-Schmidt algorithm,
-     - finalize and save PCA results
+     - aggregates the column norms and final loading contributions,
+     - sends the global loadings to each client for local output.
     """
 
     print("👋 Hello from the ServerApp! Server Started..........")
@@ -202,60 +201,27 @@ def main(grid: Grid, context: Context) -> None:
     )
     global_eigenvector_norm, _ = aggregator.aggregate_eigenvector_norms([norm_sum])
 
-    stage = "pca::normalise_g_upgate_h"
     h_sum = aggregate(
         "pca::normalise_g_upgate_h",
         arrays={"GLOBAL_EIGENVECTOR_NORM": global_eigenvector_norm},
         clipping_range=rc.secagg_clipping_range_power,
     )
-    #------------------------------------------------
-    # // STEP 8: Perform aggregate local h and finish
-    #------------------------------------------------
+    # STEP 8: Share only the final global loadings. Outputs stay at each site.
     global_H_matrix = aggregator.aggregate_h2([h_sum])
-            
-    replies = broadcast.send(
-        "pca::get_h_and_compute_projections",
-        arrays={"H_GLOBAL": global_H_matrix},
-    )
+    finalize_clients(broadcast, global_H_matrix, all_node_ids)
+    print("COMPLETED")
 
-    projections_list = []
+
+def finalize_clients(broadcast: Broadcast, global_h: np.ndarray, node_ids: list[int]) -> None:
+    """Require one completion acknowledgement from each participating node."""
+    stage = "pca::finalize_local"
+    replies = list(broadcast.send(stage, arrays={"H_GLOBAL": global_h}))
+    require_successful_replies(replies, len(node_ids), stage)
+    if len(replies) != len(node_ids) or {r.metadata.src_node_id for r in replies} != set(node_ids):
+        raise RuntimeError("Missing, duplicate or unexpected node in final replies")
     for reply in replies:
-        projections = reply.content["arrays"]["PROJECTIONS"].numpy()
-        #print("Received LOCAL_ORTHOGONALISE:", local_eigenvector_norm.shape)
-        projections_list.append(projections)
-        print("projections_list length:", len(projections_list))
-    data_print(projections_list)
-     
-    #-------------------------------------
-    # // STEP 9: Perform share projections
-    #-------------------------------------
-    final = aggregator.redistribute_projections(projections_list)
-            
-    replies = broadcast.send(
-        "pca::share_projections",
-        arrays={"PROJECTIONS": final["PROJECTIONS"]},
-    )
-    
-    print("NUMBER OF REPLIES:", len(replies))
-    for i, reply in enumerate(replies):
-        print(f"REPLY {i}:")
-        data_print(reply)
-        data_print("CONTENT:", reply.content)
-    
-    finished_clients = 0
-    for reply in replies:
-        if "metrics" in reply.content:
-            if reply.content["metrics"].get("FINISHED") == 1.0:
-                finished_clients +=1
-    
-    if finished_clients == rc.expected_clients:
-       stage = "terminal"
-       print("COMPLETED")
-    else:
-        print(
-            f"ERROR: {finished_clients}/{rc.expected_clients} "
-            "clients reported FINISHED"
-    )
+        if "arrays" in reply.content or reply.content.get("metrics", {}).get("FINISHED") != 1.0:
+            raise RuntimeError("Expected a FINISHED acknowledgement without output arrays")
 
 
 def wait_for_exactly_n_clients(grid: Grid, expected_clients: int) -> list[int]:

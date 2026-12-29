@@ -278,12 +278,3 @@ class AggregatorFCFederatedPCA(FCFederatedPCA):
         # send data if smpc is used
         self.send_data = self.use_smpc
         return True
-
-    def redistribute_projections(self, projections_list):
-        #myproj = []
-        #for n in projections_list:
-        #    myproj.append(n)
-        #myproj = np.concatenate(myproj, axis=0)
-        myproj = np.concatenate(projections_list, axis=1)
-        self.out = {"PROJECTIONS":myproj}
-        return self.out
